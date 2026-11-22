@@ -13,6 +13,7 @@
 --   sidebar.card       boolean  show the selected chat's or folder's card at the bottom of the sidebar (absent = on)
 --   sidebar.parked_folded boolean whether the sidebar's Parked section is folded (absent = unfolded)
 --   sidebar.auth       string   per-session capability token shared by the panel VM and window routes
+--   chats.classic      object   OMP chat uid -> true when it opens with omp's classic renderer (`PI_TUI_NATIVE=0`)
 local store = {}
 
 store.WIDTH_KEY = "sidebar.width"
@@ -77,6 +78,21 @@ end
 function store.collapse_style(): string
 	local style = store.get(store.STYLE_KEY)
 	return if style == "rail" or style == "tile" then style else "hide"
+end
+
+store.CLASSIC_KEY = "chats.classic"
+
+-- Whether OMP chat `uid` opens with omp's classic renderer instead of Tern's native surface.
+function store.classic(uid: string): boolean
+	local map = store.get(store.CLASSIC_KEY)
+	return type(map) == "table" and map[uid] == true
+end
+
+function store.set_classic(uid: string, on: boolean)
+	local map = store.get(store.CLASSIC_KEY)
+	if type(map) ~= "table" then map = {} end
+	map[uid] = if on then true else nil
+	store.set(store.CLASSIC_KEY, map)
 end
 
 return store

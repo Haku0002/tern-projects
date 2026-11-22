@@ -1307,6 +1307,11 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		local ok_ag, agents = pcall(function() return cx.settings:get("agents") end)
 		cmd = resume.command(cmd, (if ok_ag and type(agents) == "table" then agents else {}) :: any)
 	end
+	-- omp's classic renderer, for chats whose screen Tern's native surface drops (the pane stays blank).
+	-- Tern runs the command line in the platform shell: PowerShell on Windows, sh elsewhere.
+	if param(query, "classic") == "1" and string.match(cmd, "^omp%s") then
+		cmd = (if tern.runtime.os == "windows" then "$env:PI_TUI_NATIVE='0'; " else "PI_TUI_NATIVE=0 ") .. cmd
+	end
 	open_chat(cx, origin, { cwd = cwd, cmd = cmd, place = place, uid = uid, title = title, sessions = sessions })
 	return { handled = true }
 end)

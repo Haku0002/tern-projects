@@ -382,6 +382,7 @@ local function resume(s: any, chat: any, place: string)
 		if chat.agent == "omp" then
 			local sessions = if type(r.sessions) == "table" and #r.sessions > 0 then r.sessions else {chat.id}
 			if type(sessions[1]) == "string" then url ..= "&sessions=" .. fmt.pct(table.concat(sessions, ",")) end
+			if type(chat.uid) == "string" and store.classic(chat.uid) then url ..= "&classic=1" end
 		end
 		open_window_url(s, url)
 	end
@@ -396,7 +397,10 @@ local function fork_chat(s: any, chat: any, place: string)
 	if not can_fork(chat) then return end
 	local r = chat.resume
 	local cwd = if type(chat.cwd) == "string" and chat.cwd ~= "" then chat.cwd else (r.cwd or "")
-	open_window_url(s, "tern-projects://launch?cwd=" .. fmt.pct(cwd) .. "&cmd=" .. fmt.pct(r.fork) .. "&place=" .. place)
+	local url = "tern-projects://launch?cwd=" .. fmt.pct(cwd) .. "&cmd=" .. fmt.pct(r.fork) .. "&place=" .. place
+	-- A fork carries its parent's history, so it opens the way the parent does.
+	if chat.agent == "omp" and type(chat.uid) == "string" and store.classic(chat.uid) then url ..= "&classic=1" end
+	open_window_url(s, url)
 	toast(s, "info", "Forking chat", chat.title or chat.uid)
 	tern.timer(2200, function() if live(s) then refresh(s) end end)
 	tern.timer(6500, function() if live(s) then refresh(s) end end)
@@ -975,6 +979,10 @@ local function menu_entries(s: any, key: string): {string}
 				table.insert(out, id)
 			end
 		end
+		if row.ref.agent == "omp" and type(row.ref.uid) == "string" then
+			table.insert(out, "-")
+			table.insert(out, if store.classic(row.ref.uid) then "tern-display" else "classic-display")
+		end
 		local lv = live_for_chat(s, row.ref)
 		if lv then
 			table.insert(out, "-")
@@ -1023,6 +1031,8 @@ local MENU_META: {[string]: any} = {
 	["fork-in-split-right"] = {label = "Fork in Split Right", icon = "split", hint = {"shift", MOD_KEY, "b"}},
 	["fork-in-split-down"] = {label = "Fork in Split Down", icon = "split-down"},
 	["fork-in-new-tab"] = {label = "Fork in New Tab", icon = "tabs-h"},
+	["classic-display"] = {label = "Use classic display", icon = "terminal"},
+	["tern-display"] = {label = "Use Tern display", icon = "terminal"},
 	["park-chat-pane"] = {label = "Park chat pane", icon = "layers"},
 	["close-chat-pane"] = {label = "Close chat pane", icon = "x", tone = "error"},
 	["close-parked-tile"] = {label = "Close parked tile", icon = "x", tone = "error", hint = {"delete"}},
@@ -1519,6 +1529,13 @@ local function chat_action(s: any, act: string, chat: any)
 	elseif act == "copy-resume-command" then copy(s, chat.resume and chat.resume.command or "", "resume command")
 	elseif act == "copy-chat-id" then copy(s, chat.id or chat.uid, "chat ID")
 	elseif act == "rename…" then open_rename(s, chat)
+	elseif act == "classic-display" or act == "tern-display" then
+		-- omp's classic renderer for chats whose screen Tern's native surface can't take (it shows blank).
+		local on = act == "classic-display"
+		store.set_classic(chat.uid, on)
+		local lv = live_for_chat(s, chat)
+		toast(s, "success", if on then "Classic display on" else "Tern display on",
+			if lv then "Close the chat's pane and open it again to switch." else "Applies whenever this chat opens.")
 	elseif act == "pin" or act == "unpin" then
 		mutate(s, {op = "chat-update", uid = chat.uid, pinned = act == "pin"}, function() toast(s, "success", if act == "pin" then "Pinned" else "Unpinned") end)
 	elseif act == "archive" or act == "restore" then

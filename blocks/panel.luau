@@ -486,7 +486,7 @@ local function remember_width(s: any)
 	tern.timer(300, function()
 		local cols = s.cols
 		if s.width_gen ~= gen or not s.fitted or s.checking or s.collapsed or s.sizing or not cols or cols < store.MIN_WIDTH or not live(s) then return end
-		if math.abs(store.width() - cols) > 2 then store.set(store.WIDTH_KEY, cols) end
+		open_window_url(s, "tern-projects://sidebar?state=resized&pane=" .. tostring(s.cx.pane) .. "&cols=" .. tostring(math.floor(cols)))
 	end)
 end
 -- Folds or unfolds a project row; the unfolded set survives restarts.
@@ -2260,7 +2260,12 @@ local panel: BlockDef<any> = {
 			s.collapsed = store.collapse_style() == "rail" and store.get(store.COLLAPSED_KEY) == true
 			fit_soon(s)
 		end
-		tern.timer(80, function() if live(s) then open_window_url(s, "tern-projects://sidebar?state=sync&pane=" .. tostring(s.cx.pane)) end end)
+		tern.timer(80, function()
+			if live(s) then
+				local rail = if s.collapsed and not s.tile then "1" else "0"
+				open_window_url(s, "tern-projects://sidebar?state=sync&pane=" .. tostring(s.cx.pane) .. "&rail=" .. rail)
+			end
+		end)
 		rebuild(s)
 		if s.mode == "settings" then watch_shortcuts(s) end
 		refresh(s)

@@ -40,9 +40,13 @@ local last_mode: { [number]: string } = {}
 local prev_focus: { [number]: number } = {}
 -- Sidebars currently narrowed to the icon rail (tiled, but collapsed).
 local rail_panes: { [number]: boolean } = {}
+-- Last observed split-width share per tiled sidebar pane, to distinguish divider drags from window resizes.
+local last_share: { [number]: number } = {}
 -- Last serialized `live-panes` payload sent to each sidebar pane, to skip redundant events.
 local last_live_sig: { [number]: string } = {}
--- Per tab: the chat pane focused last, which Open in Main replaces and the splits divide.
+-- Coalesces bursty pane events (cwd, title, agent state) into a single sync pass.
+local sync_scheduled = false
+local sync_gen = 0
 local main_of: { [number]: number } = {}
 -- Tabs created in this window whose first pane hasn't arrived yet; that pane brings the automatic sidebar.
 local new_tabs: { [number]: boolean } = {}
@@ -141,6 +145,17 @@ local function width_share(cx: WindowCx, tab: number, pane: number): number?
 	return if layout ~= nil then walk(layout.root) else nil
 end
 
+local function record_share(cx: WindowCx, tab: number?, pane: number): number?
+	if tab == nil then
+		return nil
+	end
+	local share = width_share(cx, tab, pane)
+	if share ~= nil then
+		last_share[pane] = share
+	end
+	return share
+end
+
 -- Sizes sidebar `pane` to `cols` within the handler that just docked it, before Tern draws a frame, so it
 -- appears at that width instead of the half Tern gives a new split. Needs the tab width a sidebar measured
 -- (`sidebar.tab_cols`); returns false without one, and the panel's own fit sizes it after it lands.
@@ -228,19 +243,34 @@ local function forget(pane: number)
 end
 
 -- Drops records whose pane exited, changed directory, or (when only one local session exists) no longer exists.
-local function reconcile(cx: WindowCx)
+local function reconcile(cx: WindowCx, panes_by_id: { [number]: PaneInfo }?)
 	local map = open_chats()
-	local single = false
-	local ok_s, sess = pcall(function() return cx.sessions:list() end)
-	local ok_h, hosts = pcall(function() return cx.hosts:list() end)
-	if ok_s and ok_h and #sess <= 1 and #hosts <= 1 then
-		single = true
+	local by_id = panes_by_id
+	if by_id == nil then
+		by_id = {}
+		for _, p in cx.session:panes() do
+			by_id[p.pane] = p
+		end
 	end
+	local single: boolean? = nil
 	local changed = false
 	for uid, entry in map do
 		local pane = if type(entry) == "table" and type(entry.pane) == "number" then entry.pane else nil
-		local info = if pane ~= nil then find_pane(cx, pane) else nil
-		if pane == nil or (info == nil and single) or (info ~= nil and not live_chat(info, entry, nil)) then
+		local info = if pane ~= nil then (by_id :: { [number]: PaneInfo })[pane] else nil
+		if pane == nil then
+			map[uid] = nil
+			changed = true
+		elseif info == nil then
+			if single == nil then
+				local ok_s, sess = pcall(function() return cx.sessions:list() end)
+				local ok_h, hosts = pcall(function() return cx.hosts:list() end)
+				single = ok_s and ok_h and #sess <= 1 and #hosts <= 1
+			end
+			if single then
+				map[uid] = nil
+				changed = true
+			end
+		elseif not live_chat(info, entry, nil) then
 			map[uid] = nil
 			changed = true
 		end
@@ -278,19 +308,58 @@ local function pane_state(p: PaneInfo, ag: AgentBlock?): string
 end
 
 local function is_fork_command(cmd: string): boolean
-	return string.find(cmd, "%-%-fork") ~= nil or string.match(cmd, "codex%s+fork%s") ~= nil
+	if string.find(cmd, "--fork", 1, true) ~= nil then
+		return true
+	end
+	return string.find(cmd, "codex", 1, true) ~= nil and string.match(cmd, "codex%s+fork%s") ~= nil
 end
 
 local function extract_session_id(cmd: string): string?
 	if is_fork_command(cmd) then
 		return nil
 	end
-	local jl = string.match(cmd, "([%w_%-]+)%.jsonl")
-	if jl ~= nil then
-		return string.match(jl, "Z_([%w_%-]+)$") or jl
+	local jl_pos = string.find(cmd, ".jsonl", 1, true)
+	if jl_pos ~= nil then
+		local slice = string.sub(cmd, math.max(1, jl_pos - 200), jl_pos + 5)
+		local jl = string.match(slice, "([%w_%-]+)%.jsonl")
+		if jl ~= nil then
+			return string.match(jl, "Z_([%w_%-]+)$") or jl
+		end
 	end
-	return string.match(cmd, "%-%-resume%s+['\"]?([%w_%-]+)['\"]?")
-		or string.match(cmd, "%sresume%s+['\"]?([%w_%-]+)['\"]?")
+	local res_pos = string.find(cmd, "resume", 1, true)
+	if res_pos ~= nil then
+		local slice = string.sub(cmd, math.max(1, res_pos - 4), math.min(#cmd, res_pos + 160))
+		return string.match(slice, "%-%-resume%s+['\"]?([%w_%-]+)['\"]?")
+			or string.match(slice, "%sresume%s+['\"]?([%w_%-]+)['\"]?")
+	end
+	return nil
+end
+
+-- Fallback when `chats.open` does not know `uid` (e.g. a pane started outside the sidebar, or whose uid
+-- shifted after a rewind chain collapsed): finds a live pane in this window running any session in `sessions`.
+local function live_session_pane(cx: WindowCx, uid: string?, cwd: string, title: string?, sessions: { string }?): PaneInfo?
+	if sessions == nil or #sessions == 0 then
+		return nil
+	end
+	local wanted: { [string]: boolean } = {}
+	for _, id in sessions do
+		wanted[id] = true
+	end
+	local agents = agent_map(cx)
+	for _, p in cx.session:panes() do
+		if p.block ~= KIND and (p.kind == "agent" or p.kind == "terminal") and p.exited == nil then
+			local ag = agents[p.pane]
+			local cmd = if ag ~= nil and type(ag.command) == "string" then ag.command elseif p.running ~= nil then p.running.line else nil
+			local sid = if cmd ~= nil then extract_session_id(cmd) else nil
+			if sid ~= nil and wanted[sid] and (p.cwd == nil or p.cwd == "" or same_dir(p.cwd, cwd)) then
+				if uid ~= nil then
+					remember(uid, p.pane, cwd, title)
+				end
+				return p
+			end
+		end
+	end
+	return nil
 end
 
 local function infer_agent(cmd: string?, prog: string?): string?
@@ -392,7 +461,8 @@ local function finish_open(cx: WindowCx, sidebar: PaneInfo, main_before: number?
 		-- width (the panel refits it if the tab's width isn't known yet).
 		local target = if rail_panes[sidebar.pane] then store.COLLAPSED else store.width()
 		snap_width(cx, tab, sidebar.pane, target)
-		cx.session:event(sidebar.pane, { ev = "action", id = "main", act = "sidebar-fit" })
+		record_share(cx, tab, sidebar.pane)
+		send_panel(cx, sidebar.pane, { ev = "action", id = "main", act = "sidebar-fit" })
 	end
 	sync_panels(cx)
 end
@@ -403,7 +473,7 @@ local function open_session_in_layout(cx: WindowCx, sidebar: PaneInfo, req: Open
 	local tab = sidebar.tab :: number
 	local main = main_pane(cx, tab)
 	local uid = req.uid
-	local existing = if uid ~= nil then open_pane(cx, uid, req.cwd) else nil
+	local existing = (if uid ~= nil then open_pane(cx, uid, req.cwd) else nil) or live_session_pane(cx, uid, req.cwd, req.title, req.sessions)
 	local ok, result = pcall(function(): number?
 		if existing ~= nil then
 			return if show_open(cx, existing, sidebar.pane, main, req.place) then existing.pane else nil
@@ -454,7 +524,9 @@ end
 -- carries on there, so the two diverge and the chat shows up twice. That chat is left where it runs.
 local function open_chat(cx: WindowCx, sidebar: PaneInfo, req: OpenRequest)
 	local sessions = req.sessions
-	if sessions == nil or (req.uid ~= nil and open_pane(cx, req.uid, req.cwd) ~= nil) then
+	local already = (req.uid ~= nil and open_pane(cx, req.uid, req.cwd) ~= nil)
+		or live_session_pane(cx, req.uid, req.cwd, req.title, sessions) ~= nil
+	if sessions == nil or already then
 		open_session_in_layout(cx, sidebar, req)
 		return
 	end
@@ -513,14 +585,17 @@ local function dock_sidebar(cx: WindowCx, pane: number, tab: number): boolean
 	end
 	snap_width(cx, tab, pane, store.width())
 	store.set(store.COLLAPSED_KEY, false)
-	cx.session:event(pane, { ev = "action", id = "main", act = "sidebar-state", value = "expanded", share = width_share(cx, tab, pane) })
-	cx.session:event(pane, { ev = "action", id = "main", act = "sidebar-fit" })
+	local share = record_share(cx, tab, pane)
+	send_panel(cx, pane, { ev = "action", id = "main", act = "sidebar-state", value = "expanded", share = share })
+	send_panel(cx, pane, { ev = "action", id = "main", act = "sidebar-fit" })
 	return true
 end
 
 -- Tracks tiled sidebars, docks sidebars Tern dealt back from the deck, and pushes live open/parked pane state
 -- plus each tab's active chat directory to this window's sidebars whenever anything changed.
 sync_panels = function(cx: WindowCx, force_pane: number?)
+	sync_gen += 1
+	sync_scheduled = false
 	local all_panes = cx.session:panes()
 	local tabs: { [number]: boolean } = {}
 	local panels: { PaneInfo } = {}
@@ -565,12 +640,14 @@ sync_panels = function(cx: WindowCx, force_pane: number?)
 		end
 	end
 
+	local sid_by_pane: { [number]: string } = {}
 	for _, p in all_panes do
 		if p.block ~= KIND and (p.kind == "agent" or p.kind == "terminal") and p.exited == nil then
 			local ag = agents[p.pane]
 			local cmd = if ag ~= nil and type(ag.command) == "string" then ag.command elseif p.running ~= nil then p.running.line else nil
 			local sid = if cmd ~= nil then extract_session_id(cmd) else nil
 			if sid ~= nil then
+				sid_by_pane[p.pane] = sid
 				sess_out[sid] = {
 					pane = p.pane,
 					parked = p.parked == true,
@@ -588,7 +665,10 @@ sync_panels = function(cx: WindowCx, force_pane: number?)
 			local uid = uid_by_pane[p.pane]
 			local cmd = if ag ~= nil and type(ag.command) == "string" then ag.command elseif p.running ~= nil then p.running.line else nil
 			local agent = if uid ~= nil then string.match(uid, "^([^:]+):") else infer_agent(cmd, p.program)
-			local sid = if cmd ~= nil then extract_session_id(cmd) else nil
+			local sid = sid_by_pane[p.pane]
+			if sid == nil and p.exited ~= nil and cmd ~= nil then
+				sid = extract_session_id(cmd)
+			end
 			local cwd = if type(p.cwd) == "string" then p.cwd else ""
 			local title = saved_title[p.pane]
 			if title == nil or title == "" then
@@ -606,7 +686,6 @@ sync_panels = function(cx: WindowCx, force_pane: number?)
 			})
 		end
 	end
-
 	local chrome_dirty = #parked_out ~= parked_count
 	parked_count = #parked_out
 	if not chrome_dirty then
@@ -625,16 +704,24 @@ sync_panels = function(cx: WindowCx, force_pane: number?)
 	end
 
 	local parked_arr = tern.json.array(parked_out)
+	local base_sig = if #panels > 0 then tern.json.encode({ o = open_out, s = sess_out, p = parked_arr }) else ""
+	local tab_cwd_cache: { [number]: string } = {}
 	for _, panel in panels do
 		local tab_cwd = ""
 		if panel.tab ~= nil then
-			local m = main_pane(cx, panel.tab)
-			local mi = if m ~= nil then pane_by_id[m] else nil
-			if mi ~= nil and type(mi.cwd) == "string" and mi.cwd ~= "" then
-				tab_cwd = mi.cwd
+			local cached = tab_cwd_cache[panel.tab]
+			if cached ~= nil then
+				tab_cwd = cached
+			else
+				local m = main_pane(cx, panel.tab)
+				local mi = if m ~= nil then pane_by_id[m] else nil
+				if mi ~= nil and type(mi.cwd) == "string" and mi.cwd ~= "" then
+					tab_cwd = mi.cwd
+				end
+				tab_cwd_cache[panel.tab] = tab_cwd
 			end
 		end
-		local sig = tern.json.encode({ o = open_out, s = sess_out, p = parked_arr, c = tab_cwd })
+		local sig = base_sig .. "\0" .. tab_cwd
 		if force_pane == panel.pane or last_live_sig[panel.pane] ~= sig then
 			if send_panel(cx, panel.pane, {
 				ev = "action",
@@ -663,12 +750,13 @@ local function collapse_sidebar(cx: WindowCx, pane: number, style: string)
 		return
 	end
 	rail_panes[pane] = nil
+	last_share[pane] = nil
 	if style == "tile" then
 		if not cx.layout:float(pane, main :: number, "tl", { focus = false }) then
 			cx:toast("error", "Could not collapse Projects", "Tern did not float the sidebar.")
 			return
 		end
-		cx.session:event(pane, { ev = "action", id = "main", act = "sidebar-state", value = "collapsed", tile = true })
+		send_panel(cx, pane, { ev = "action", id = "main", act = "sidebar-state", value = "collapsed", tile = true })
 	else
 		local existing_parked: number? = nil
 		for _, p in cx.session:panes() do
@@ -689,7 +777,7 @@ local function collapse_sidebar(cx: WindowCx, pane: number, style: string)
 			end
 			parked_from[pane] = tab
 			was_parked[pane] = true
-			cx.session:event(pane, { ev = "action", id = "main", act = "sidebar-state", value = "collapsed", tile = false })
+			send_panel(cx, pane, { ev = "action", id = "main", act = "sidebar-state", value = "collapsed", tile = false })
 		end
 	end
 	store.set(store.COLLAPSED_KEY, true)
@@ -716,7 +804,7 @@ local function size_sidebar(cx: WindowCx, pane: number, state: string, cols: num
 			dock_sidebar(cx, pane, info.tab)
 			sync_panels(cx, pane)
 		elseif state == "fit" then
-			cx.session:event(pane, { ev = "action", id = "main", act = "sidebar-state", value = "collapsed", tile = true })
+			send_panel(cx, pane, { ev = "action", id = "main", act = "sidebar-state", value = "collapsed", tile = true })
 		end
 		return
 	end
@@ -749,17 +837,57 @@ local function size_sidebar(cx: WindowCx, pane: number, state: string, cols: num
 	if state ~= "fit" then
 		store.set(store.COLLAPSED_KEY, narrow)
 	end
-	cx.session:event(pane, {
+	local share = record_share(cx, if info ~= nil then info.tab else nil, pane)
+	send_panel(cx, pane, {
 		ev = "action",
 		id = "main",
 		act = "sidebar-state",
 		value = if narrow then "collapsed" else "expanded",
-		share = if info ~= nil and info.tab ~= nil then width_share(cx, info.tab, pane) else nil,
+		share = share,
 	})
 	if state == "collapse" and narrow and info ~= nil and info.tab ~= nil then
 		local main = main_pane(cx, info.tab)
 		if main ~= nil then
 			cx.layout:focus(main)
+		end
+	end
+end
+
+-- Distinguishes a user dragging the sidebar divider (split ratio changes -> remember width) from a
+-- window resize/maximize (split ratio stays fixed while cols jumps -> keep remembered width and refit).
+local function handle_sidebar_resized(cx: WindowCx, pane: number, cols: number)
+	if rail_panes[pane] then
+		return
+	end
+	local info = find_pane(cx, pane)
+	if info == nil or info.tab == nil or info.floating or info.parked then
+		return
+	end
+	local tab = info.tab :: number
+	if #leaves(cx, tab) < 2 then
+		return
+	end
+	local share = width_share(cx, tab, pane)
+	if share == nil or share <= 0.02 or share >= 0.98 then
+		return
+	end
+	local total = math.floor(cols / share + 0.5)
+	local known_total = store.tab_cols()
+	if known_total == nil or math.abs(known_total - total) > 1 then
+		store.set(store.TAB_COLS_KEY, total)
+	end
+	local prev = last_share[pane]
+	if prev ~= nil and math.abs(share - prev) >= 0.004 then
+		last_share[pane] = share
+		local clamped = math.min(cols, 160)
+		if clamped >= store.MIN_WIDTH and math.abs(store.width() - clamped) > 2 then
+			store.set(store.WIDTH_KEY, clamped)
+		end
+	else
+		last_share[pane] = share
+		local target = store.width()
+		if math.abs(cols - target) > 2 then
+			size_sidebar(cx, pane, "fit", cols, false)
 		end
 	end
 end
@@ -812,7 +940,7 @@ local function toggle(cx: WindowCx, mode: string)
 			return
 		end
 		local new_cwd = if f ~= panel then fi.cwd or "" else ""
-		cx.session:event(panel, {
+		send_panel(cx, panel, {
 			ev = "action",
 			id = "main",
 			act = "open=" .. mode .. ":" .. new_cwd,
@@ -837,6 +965,7 @@ local function toggle(cx: WindowCx, mode: string)
 		return
 	end
 	snap_width(cx, tab, new_pane, store.width())
+	record_share(cx, tab, new_pane)
 	store.set(store.COLLAPSED_KEY, false)
 	last_mode[new_pane] = mode
 	prev_focus[new_pane] = f
@@ -871,6 +1000,7 @@ local function auto_sidebar(cx: WindowCx, tab: number)
 		else
 			snap_width(cx, tab, pane, store.width())
 		end
+		record_share(cx, tab, pane)
 		sync_panels(cx, pane)
 	end
 end
@@ -1044,9 +1174,12 @@ end
 tern.on("window_start", function(cx: WindowCx)
 	migrate_keybinds(cx)
 	reconcile(cx)
-	if store.collapse_style() == "rail" and store.get(store.COLLAPSED_KEY) == true then
-		for _, p in cx.session:panes() do
-			if p.block == KIND and not p.parked and not p.floating then
+	local is_rail_style = store.collapse_style() == "rail"
+	local collapsed = store.get(store.COLLAPSED_KEY) == true
+	for _, p in cx.session:panes() do
+		if p.block == KIND and not p.parked and not p.floating and p.tab ~= nil then
+			local share = record_share(cx, p.tab, p.pane)
+			if is_rail_style and ((share ~= nil and share <= 0.11) or (share == nil and collapsed)) then
 				rail_panes[p.pane] = true
 			end
 		end
@@ -1123,6 +1256,7 @@ tern.on("pane_closed", function(ev: PaneEvent, cx: WindowCx)
 	was_parked[ev.pane] = nil
 	nudged[ev.pane] = nil
 	rail_panes[ev.pane] = nil
+	last_share[ev.pane] = nil
 	last_live_sig[ev.pane] = nil
 	for tab, pane in main_of do
 		if pane == ev.pane then
@@ -1133,7 +1267,8 @@ tern.on("pane_closed", function(ev: PaneEvent, cx: WindowCx)
 	-- A sidebar left alone in its tab fills it; that width is no choice of the user's.
 	for _, p in cx.session:panes() do
 		if p.block == KIND and p.tab ~= nil and #leaves(cx, p.tab) == 1 then
-			cx.session:event(p.pane, { ev = "action", id = "main", act = "sidebar-hold" })
+			last_share[p.pane] = nil
+			send_panel(cx, p.pane, { ev = "action", id = "main", act = "sidebar-hold" })
 		end
 	end
 	sync_panels(cx)
@@ -1183,10 +1318,27 @@ tern.on("pane_created", function(ev: PaneEvent, cx: WindowCx)
 	sync_panels(cx)
 end)
 
+local function schedule_sync()
+	if sync_scheduled then
+		return
+	end
+	sync_scheduled = true
+	local gen = sync_gen
+	tern.timer(60, function(later: WindowCx?)
+		if sync_gen ~= gen then
+			return
+		end
+		sync_scheduled = false
+		if later ~= nil then
+			reconcile(later)
+			sync_panels(later)
+		end
+	end)
+end
+
 for _, ev_name in { "cwd", "title", "command_started", "command_finished", "agent_state", "agent_finished" } do
-	tern.on(ev_name, function(_ev: any, cx: WindowCx)
-		reconcile(cx)
-		sync_panels(cx)
+	tern.on(ev_name, function(_ev: any, _cx: WindowCx)
+		schedule_sync()
 	end)
 end
 
@@ -1262,7 +1414,18 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	if route == "sidebar" then
 		local state, cols = param(query, "state"), param(query, "cols")
 		if state == "sync" then
+			local rail_param = param(query, "rail")
+			if rail_param == "1" then
+				rail_panes[origin.pane] = true
+			elseif rail_param == "0" then
+				rail_panes[origin.pane] = nil
+			end
+			if last_share[origin.pane] == nil and origin.tab ~= nil then
+				record_share(cx, origin.tab, origin.pane)
+			end
 			sync_panels(cx, origin.pane)
+		elseif state == "resized" and cols ~= nil and string.match(cols, "^[1-9]%d?%d?$") then
+			handle_sidebar_resized(cx, origin.pane, tonumber(cols) :: number)
 		elseif (state == "collapse" or state == "expand" or state == "fit") and (cols == nil or string.match(cols, "^[1-9]%d?%d?$")) then
 			size_sidebar(cx, origin.pane, state, if cols ~= nil then tonumber(cols) else nil, param(query, "rail") == "1")
 		end

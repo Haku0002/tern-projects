@@ -68,6 +68,7 @@ struct Head {
     id: String,
     continuation_of: Option<String>,
     parent: Option<String>,
+    parent_is_path: bool,
     cache_key: bool,
     first_entry: Option<String>,
     /// True only when a pre-18.13 omp (< `continuationOf`) wrote new entries after this header's timestamp.
@@ -83,27 +84,49 @@ fn is_pre_18_13(ver: &str) -> bool {
     (maj, min) < (18, 13)
 }
 
-/// Reads the last JSON record of `file` by scanning the final 16 KiB, returning `(timestamp_ms, runtime_version)`.
-fn read_tail_entry(mut file: &std::fs::File) -> (Option<i64>, Option<String>) {
+fn is_session_path(raw: &str) -> bool {
+    raw.contains('/') || raw.contains('\\') || raw.ends_with(".jsonl")
+}
+
+/// Extracts the session UUID from either a bare id or a session file path (`.../2026-..._<id>.jsonl`).
+fn parent_uuid(raw: &str) -> &str {
+    if !is_session_path(raw) {
+        return raw;
+    }
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let stem = base.strip_suffix(".jsonl").unwrap_or(base);
+    stem.rsplit_once('_').map_or(stem, |(_, id)| id)
+}
+
+/// Reads the last real JSON record of `file` (skipping `session`, `title`, and `session_exit` markers) by
+/// scanning widening tail windows up to 2 MiB, returning `(timestamp_ms, runtime_version)`.
+fn read_tail_real_entry(mut file: &std::fs::File) -> (Option<i64>, Option<String>) {
     let Ok(len) = file.metadata().map(|m| m.len()) else { return (None, None) };
-    let start = len.saturating_sub(16_384);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return (None, None);
-    }
-    let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
-        return (None, None);
-    }
-    for line in String::from_utf8_lossy(&buf).lines().rev() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') { continue; }
-        let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
-        if matches!(v.get("type").and_then(Value::as_str), Some("session" | "title")) {
-            continue;
+    for window in [16_384u64, 262_144, 2_097_152] {
+        let start = len.saturating_sub(window);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return (None, None);
         }
-        let ts = get_ts(&v);
-        let ver = v.get("runtime").and_then(|r| r.get("version")).and_then(Value::as_str).map(str::to_owned);
-        return (ts, ver);
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() {
+            return (None, None);
+        }
+        for line in String::from_utf8_lossy(&buf).lines().rev() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') { continue; }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
+            match v.get("type").and_then(Value::as_str) {
+                Some("session" | "title") => continue,
+                Some("custom") if v.get("customType").and_then(Value::as_str) == Some("session_exit") => continue,
+                _ => {}
+            }
+            let ts = get_ts(&v);
+            let ver = v.get("runtime").and_then(|r| r.get("version")).and_then(Value::as_str).map(str::to_owned);
+            return (ts, ver);
+        }
+        if start == 0 {
+            break;
+        }
     }
     (None, None)
 }
@@ -123,10 +146,13 @@ fn read_head(path: &Path) -> Option<Head> {
                 Some("title") => continue,
                 Some("session") => {
                     header_ts = get_ts(&v);
+                    let parent = text("parentSession");
+                    let parent_is_path = parent.as_deref().is_some_and(is_session_path);
                     head = Some(Head {
                         id: text("id")?,
                         continuation_of: text("continuationOf"),
-                        parent: text("parentSession"),
+                        parent,
+                        parent_is_path,
                         cache_key: v.get("providerPromptCacheKey").is_some(),
                         first_entry: None,
                         legacy_rotated: false,
@@ -143,7 +169,7 @@ fn read_head(path: &Path) -> Option<Head> {
     }
     if let Some(h) = head.as_mut() {
         if h.continuation_of.is_none() && h.parent.is_some() && h.cache_key {
-            let (tail_ts, tail_ver) = read_tail_entry(&file);
+            let (tail_ts, tail_ver) = read_tail_real_entry(&file);
             if let (Some(hts), Some(tts), Some(ver)) = (header_ts, tail_ts, tail_ver.as_deref()) {
                 h.legacy_rotated = tts >= hts && is_pre_18_13(ver);
             }
@@ -161,7 +187,7 @@ fn moved_from(heads: &[Option<Head>], ids: &HashMap<&str, usize>, child: usize) 
     if let Some(from) = &h.continuation_of {
         return ids.get(from.as_str()).copied();
     }
-    let parent = *ids.get(h.parent.as_deref()?)?;
+    let parent = *ids.get(parent_uuid(h.parent.as_deref()?))?;
     let copied = h.first_entry.is_some() && heads[parent].as_ref()?.first_entry == h.first_entry;
     (h.cache_key && copied && h.legacy_rotated).then_some(parent)
 }
@@ -184,11 +210,49 @@ fn collapse_with_forks(candidates: Vec<Candidate>) -> (Vec<Candidate>, HashMap<S
             by_dir.entry(dir_of(&candidates[i])).or_default().insert(h.id.as_str(), i);
         }
     }
-    let moved: Vec<Option<usize>> = candidates
+    let mut moved: Vec<Option<usize>> = candidates
         .iter()
         .enumerate()
         .map(|(i, c)| by_dir.get(&dir_of(c)).and_then(|folder| moved_from(&heads, folder, i)).filter(|&p| p != i))
         .collect();
+    let mut tail_ts_cache: HashMap<usize, Option<i64>> = HashMap::new();
+    let mut tail_real_ts = |idx: usize| -> Option<i64> {
+        *tail_ts_cache.entry(idx).or_insert_with(|| {
+            let file = std::fs::File::open(path_of(&candidates[idx])).ok()?;
+            read_tail_real_entry(&file).0
+        })
+    };
+    // Collapse linear in-session rewinds (`createBranchedSession`): omp writes the parent's full file path
+    // in `parentSession` without `continuationOf` or `providerPromptCacheKey`, copies the prefix (same
+    // `first_entry`), and detaches recorders from the parent before creating the child. Keep genuine forks
+    // (2+ branches from the same parent, or a parent that kept receiving real entries after the branch) separate.
+    let mut rewind_cand: Vec<Option<usize>> = vec![None; candidates.len()];
+    let mut rewind_children: HashMap<usize, usize> = HashMap::new();
+    for (i, c) in candidates.iter().enumerate() {
+        if moved[i].is_some() { continue; }
+        let Some(h) = heads[i].as_ref() else { continue };
+        if h.continuation_of.is_some() || h.cache_key || !h.parent_is_path { continue; }
+        let Some(raw_parent) = h.parent.as_deref() else { continue };
+        let Some(&p) = by_dir.get(&dir_of(c)).and_then(|f| f.get(parent_uuid(raw_parent))) else { continue };
+        if p == i { continue; }
+        let Some(ph) = heads[p].as_ref() else { continue };
+        if h.first_entry.is_some() && ph.first_entry == h.first_entry {
+            rewind_cand[i] = Some(p);
+            *rewind_children.entry(p).or_default() += 1;
+        }
+    }
+    for (i, cand) in rewind_cand.into_iter().enumerate() {
+        let Some(p) = cand else { continue };
+        if rewind_children.get(&p).copied().unwrap_or(0) != 1 { continue; }
+        let Some(child_ts) = heads[i].as_ref().and_then(|h| h.session_ts) else { continue };
+        let parent_stopped = match tail_real_ts(p) {
+            Some(pl) => pl <= child_ts,
+            None => true,
+        };
+        if parent_stopped {
+            moved[i] = Some(p);
+        }
+    }
     let root_of = |mut i: usize| {
         let mut steps = 0;
         while let Some(p) = moved[i] {
@@ -197,6 +261,15 @@ fn collapse_with_forks(candidates: Vec<Candidate>) -> (Vec<Candidate>, HashMap<S
             if steps > moved.len() { break; }
         }
         i
+    };
+    let depth_of = |mut i: usize| {
+        let mut steps = 0usize;
+        while let Some(p) = moved[i] {
+            i = p;
+            steps += 1;
+            if steps > moved.len() { break; }
+        }
+        steps
     };
     let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..candidates.len() {
@@ -208,17 +281,35 @@ fn collapse_with_forks(candidates: Vec<Candidate>) -> (Vec<Candidate>, HashMap<S
     let mut forks = HashMap::new();
     let mut versions: HashMap<usize, String> = HashMap::new();
     for (root, members) in groups {
-        let newest = *members
-            .iter()
-            .max_by(|&&a, &&b| mtime(&candidates[a]).cmp(&mtime(&candidates[b])).then_with(|| candidates[a].source.cmp(&candidates[b].source)))
-            .expect("a group has a member");
+        let newest = if members.len() == 1 {
+            members[0]
+        } else {
+            let mut best = members[0];
+            let mut best_key = (
+                tail_real_ts(best).max(heads[best].as_ref().and_then(|h| h.session_ts)),
+                mtime(&candidates[best]),
+                depth_of(best),
+            );
+            for &m in &members[1..] {
+                let key = (
+                    tail_real_ts(m).max(heads[m].as_ref().and_then(|h| h.session_ts)),
+                    mtime(&candidates[m]),
+                    depth_of(m),
+                );
+                if key > best_key || (key == best_key && candidates[m].source > candidates[best].source) {
+                    best = m;
+                    best_key = key;
+                }
+            }
+            best
+        };
         keep[newest] = true;
         if let Some(rh) = heads[root].as_ref() {
             if let Some(parent_id) = rh.parent.as_deref() {
                 if rh.continuation_of.is_none() && !rh.legacy_rotated {
                     let parent_head = by_dir
                         .get(&dir_of(&candidates[root]))
-                        .and_then(|f| f.get(parent_id))
+                        .and_then(|f| f.get(parent_uuid(parent_id)))
                         .and_then(|&idx| heads[idx].as_ref());
                     let (copied_from_parent, definitely_new) = match parent_head {
                         Some(ph) => {
@@ -649,5 +740,126 @@ mod tests {
         assert_eq!(titles["N1"], "Fresh Chat");
         // The parent already shows everything the empty fork holds.
         assert!(!titles.contains_key("F3"));
+    }
+
+    #[test]
+    fn linear_rewind_chain_collapses_and_ignores_session_exit_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sess = tmp.path().join(".omp/agent/sessions/proj");
+        std::fs::create_dir_all(&sess).unwrap();
+
+        let a_path = sess.join("2026-11-27T15-37-55-430Z_A1.jsonl");
+        let b_path = sess.join("2026-11-27T17-24-09-416Z_B1.jsonl");
+        let c_path = sess.join("2026-11-28T12-50-47-953Z_C1.jsonl");
+
+        // Parent A1 stops receiving real entries at 17:24:07Z, then gets a much later session_exit marker.
+        std::fs::write(&a_path, concat!(
+            "{\"type\":\"title\",\"v\":1,\"title\":\"MoonRay Audit\",\"source\":\"auto\",\"updatedAt\":\"2026-11-27T16:00:00Z\"}\n",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"A1\",\"timestamp\":\"2026-11-27T15:37:55.430Z\",\"cwd\":\"E:\\\\moonray\"}\n",
+            "{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-11-27T15:38:00Z\",\"message\":{\"role\":\"user\",\"content\":\"start\"}}\n",
+            "{\"type\":\"message\",\"id\":\"e2\",\"timestamp\":\"2026-11-27T17:24:07.525Z\",\"message\":{\"role\":\"assistant\",\"content\":\"aborted\"}}\n",
+            "{\"type\":\"custom\",\"customType\":\"session_exit\",\"id\":\"z1\",\"timestamp\":\"2026-11-29T02:45:00Z\"}\n",
+        )).unwrap();
+
+        let a_json = serde_json::to_string(&a_path.to_string_lossy()).unwrap();
+        std::fs::write(&b_path, format!(concat!(
+            "{{\"type\":\"title\",\"v\":1,\"title\":\"MoonRay Audit\",\"source\":\"auto\",\"updatedAt\":\"2026-11-27T17:24:09.420Z\"}}\n",
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"B1\",\"timestamp\":\"2026-11-27T17:24:09.416Z\",\"cwd\":\"E:\\\\moonray\",\"parentSession\":{}}}\n",
+            "{{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-11-27T15:38:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"start\"}}}}\n",
+            "{{\"type\":\"message\",\"id\":\"e3\",\"timestamp\":\"2026-11-28T08:56:57.112Z\",\"message\":{{\"role\":\"user\",\"content\":\"retry\"}}}}\n",
+        ), a_json)).unwrap();
+
+        let b_json = serde_json::to_string(&b_path.to_string_lossy()).unwrap();
+        std::fs::write(&c_path, format!(concat!(
+            "{{\"type\":\"title\",\"v\":1,\"title\":\"MoonRay Lighting\",\"source\":\"auto\",\"updatedAt\":\"2026-11-28T13:00:00Z\"}}\n",
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"C1\",\"timestamp\":\"2026-11-28T12:50:47.953Z\",\"cwd\":\"E:\\\\moonray\",\"parentSession\":{}}}\n",
+            "{{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-11-27T15:38:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"start\"}}}}\n",
+            "{{\"type\":\"message\",\"id\":\"e4\",\"timestamp\":\"2026-11-28T14:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"latest\"}}}}\n",
+        ), b_json)).unwrap();
+
+        // Give A1 a newer file mtime (simulating session_exit write) than C1.
+        let cands = vec![
+            Candidate { source: format!("omp:{}", a_path.display()), version: "9999000:1".into() },
+            Candidate { source: format!("omp:{}", b_path.display()), version: "2000000:1".into() },
+            Candidate { source: format!("omp:{}", c_path.display()), version: "3000000:1".into() },
+        ];
+        let (kept, chains, forks) = collapse_with_forks(cands);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].source, format!("omp:{}", c_path.display()));
+        let ch = &chains[&kept[0].source];
+        assert_eq!(ch.root, "A1");
+        assert_eq!(ch.ids, ["A1", "B1", "C1"]);
+        assert!(!forks.contains_key(&kept[0].source));
+
+        let mut adapter = OmpAdapter::default();
+        let cands = adapter.candidates(tmp.path()).unwrap();
+        assert_eq!(cands.len(), 1);
+        let parsed = adapter.parse(tmp.path(), &cands[0]).unwrap().unwrap();
+        assert_eq!(parsed.id, "C1");
+        assert_eq!(adapter.uid_id(&cands[0], &parsed), "A1");
+        assert_eq!(parsed.resume.sessions, ["A1", "B1", "C1"]);
+        assert_eq!(parsed.title, "MoonRay Lighting");
+        assert!(!parsed.title.starts_with("[Fork]"));
+    }
+
+    #[test]
+    fn active_parent_two_way_branch_and_fresh_chat_stay_separate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sess = tmp.path().join(".omp/agent/sessions/proj");
+        std::fs::create_dir_all(&sess).unwrap();
+
+        // Case 1: Parent P1 kept receiving real messages AFTER C1 branched -> stay separate.
+        let p1 = sess.join("2026-11-20T01-00-00-000Z_P1.jsonl");
+        let c1 = sess.join("2026-11-20T02-00-00-000Z_C1.jsonl");
+        std::fs::write(&p1, concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"P1\",\"timestamp\":\"2026-11-20T01:00:00Z\",\"cwd\":\"E:\\\\work\"}\n",
+            "{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-11-20T01:05:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            "{\"type\":\"message\",\"id\":\"e2\",\"timestamp\":\"2026-11-20T03:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"continued\"}}\n",
+        )).unwrap();
+        std::fs::write(&c1, format!(concat!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"C1\",\"timestamp\":\"2026-11-20T02:00:00Z\",\"cwd\":\"E:\\\\work\",\"parentSession\":{}}}\n",
+            "{{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-11-20T01:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
+            "{{\"type\":\"message\",\"id\":\"c1\",\"timestamp\":\"2026-11-20T02:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"branch\"}}}}\n",
+        ), serde_json::to_string(&p1.to_string_lossy()).unwrap())).unwrap();
+
+        // Case 2: Parent P2 has TWO branch children C2A and C2B -> stay separate.
+        let p2 = sess.join("2026-11-21T01-00-00-000Z_P2.jsonl");
+        let c2a = sess.join("2026-11-21T02-00-00-000Z_C2A.jsonl");
+        let c2b = sess.join("2026-11-21T03-00-00-000Z_C2B.jsonl");
+        std::fs::write(&p2, concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"P2\",\"timestamp\":\"2026-11-21T01:00:00Z\",\"cwd\":\"E:\\\\work\"}\n",
+            "{\"type\":\"message\",\"id\":\"p2e1\",\"timestamp\":\"2026-11-21T01:05:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+        )).unwrap();
+        let p2_json = serde_json::to_string(&p2.to_string_lossy()).unwrap();
+        std::fs::write(&c2a, format!(concat!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"C2A\",\"timestamp\":\"2026-11-21T02:00:00Z\",\"cwd\":\"E:\\\\work\",\"parentSession\":{}}}\n",
+            "{{\"type\":\"message\",\"id\":\"p2e1\",\"timestamp\":\"2026-11-21T01:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
+            "{{\"type\":\"message\",\"id\":\"c2a1\",\"timestamp\":\"2026-11-21T02:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"branch a\"}}}}\n",
+        ), p2_json)).unwrap();
+        std::fs::write(&c2b, format!(concat!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"C2B\",\"timestamp\":\"2026-11-21T03:00:00Z\",\"cwd\":\"E:\\\\work\",\"parentSession\":{}}}\n",
+            "{{\"type\":\"message\",\"id\":\"p2e1\",\"timestamp\":\"2026-11-21T01:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
+            "{{\"type\":\"message\",\"id\":\"c2b1\",\"timestamp\":\"2026-11-21T03:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"branch b\"}}}}\n",
+        ), p2_json)).unwrap();
+
+        // Case 3: Path-based parentSession with DIFFERENT first_entry -> stays separate and not a fork.
+        let c3 = sess.join("2026-11-22T01-00-00-000Z_C3.jsonl");
+        std::fs::write(&c3, format!(concat!(
+            "{{\"type\":\"title\",\"v\":1,\"title\":\"Unrelated Chat\",\"source\":\"auto\",\"updatedAt\":\"2026-11-22T01:01:00Z\"}}\n",
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"C3\",\"timestamp\":\"2026-11-22T01:00:00Z\",\"cwd\":\"E:\\\\work\",\"parentSession\":{}}}\n",
+            "{{\"type\":\"message\",\"id\":\"fresh1\",\"timestamp\":\"2026-11-22T01:00:05Z\",\"message\":{{\"role\":\"user\",\"content\":\"unrelated\"}}}}\n",
+        ), p2_json)).unwrap();
+
+        let mut adapter = OmpAdapter::default();
+        let cands = adapter.candidates(tmp.path()).unwrap();
+        assert_eq!(cands.len(), 6);
+        let mut titles: HashMap<String, String> = HashMap::new();
+        for c in cands {
+            if let Some(p) = adapter.parse(tmp.path(), &c).unwrap() {
+                titles.insert(p.id, p.title);
+            }
+        }
+        assert_eq!(titles.len(), 6);
+        assert_eq!(titles["C3"], "Unrelated Chat");
     }
 }

@@ -7,6 +7,9 @@ use std::path::Path;
 /// 4: OMP forks without a message of their own are not listed.
 /// 5: linear OMP in-session rewind chains collapse into one chat.
 pub const SCHEMA_VERSION: i64 = 5;
+/// Oldest `user_version` whose SQLite table DDL matches `SCHEMA_VERSION`. Content-only schema bumps
+/// keep the existing populated cache readable while `index` rebuilds into a staging DB and swaps atomically.
+pub const COMPATIBLE_SCHEMA_MIN: i64 = 2;
 
 /// Serialize first-open journal changes as well as transactional schema creation.
 /// SQLite's journal-mode transition can return BUSY without invoking its busy handler.
@@ -40,10 +43,66 @@ pub fn open(path: &Path) -> anyhow::Result<Connection> {
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
 
     if user_version != SCHEMA_VERSION {
-        migrate(&mut conn)?;
+        let keep_compatible = user_version >= COMPATIBLE_SCHEMA_MIN
+            && user_version < SCHEMA_VERSION
+            && has_compatible_tables(&conn);
+        if !keep_compatible {
+            migrate(&mut conn)?;
+        }
     }
 
     Ok(conn)
+}
+
+fn has_compatible_tables(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('sources','sessions','sessions_fts')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .is_ok_and(|n| n == 3)
+}
+
+/// True when the index DB holds an older compatible schema version awaiting an atomic full rebuild.
+pub fn needs_rebuild(conn: &Connection) -> anyhow::Result<bool> {
+    let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    Ok(user_version != SCHEMA_VERSION)
+}
+
+/// Atomically replaces `conn`'s cached tables (`sources`, `sessions`, `sessions_fts`) from `staged_path`
+/// and bumps `user_version` to `SCHEMA_VERSION` in one `IMMEDIATE` transaction so concurrent WAL readers
+/// never observe an empty or half-populated cache.
+pub fn swap_from_staged(conn: &mut Connection, staged_path: &Path) -> anyhow::Result<()> {
+    let staged = staged_path.to_string_lossy();
+    let _ = conn.execute_batch("PRAGMA temp_store = MEMORY;");
+    conn.execute("ATTACH DATABASE ?1 AS staged", params![staged.as_ref()])
+        .with_context(|| format!("attaching staged rebuild DB {}", staged_path.display()))?;
+    let res: anyhow::Result<()> = (|| {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "
+            DELETE FROM main.sessions_fts;
+            DELETE FROM main.sessions;
+            DELETE FROM main.sources;
+            INSERT INTO main.sources(source, agent, version)
+                SELECT source, agent, version FROM staged.sources;
+            INSERT INTO main.sessions(
+                rowid, uid, agent, id, source, title, cwd, project_root, worktree_root,
+                branch, model, created_ms, updated_ms, messages, last_assistant, resume
+            )
+                SELECT rowid, uid, agent, id, source, title, cwd, project_root, worktree_root,
+                       branch, model, created_ms, updated_ms, messages, last_assistant, resume
+                FROM staged.sessions;
+            INSERT INTO main.sessions_fts(rowid, title, body)
+                SELECT rowid, title, body FROM staged.sessions_fts;
+        ",
+        )?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("DETACH DATABASE staged;");
+    res
 }
 
 /// Open read-only for a helper DB (e.g. agent stores).
@@ -336,5 +395,104 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, 0);
+    }
+
+    #[test]
+    fn compatible_schema_bump_preserves_cache_for_readers_until_atomic_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_path = dir.path().join("index.sqlite");
+        let staged_path = dir.path().join("index.rebuild.sqlite");
+
+        // Seed a populated cache and downgrade user_version to an older compatible version (e.g. 4).
+        {
+            let conn = open(&live_path).unwrap();
+            upsert_session(
+                &conn,
+                &UpsertData {
+                    uid: "omp:old",
+                    agent: "omp",
+                    id: "old",
+                    source: "omp:old.jsonl",
+                    title: "Old Cached Chat",
+                    cwd: "E:\\work",
+                    fts_title: None,
+                    project_root: "E:\\work",
+                    worktree_root: "E:\\work",
+                    branch: None,
+                    model: None,
+                    created_ms: 1,
+                    updated_ms: 1,
+                    messages: 1,
+                    last_assistant: "hi",
+                    resume_json: "{}",
+                    body: "old searchable body",
+                    source_version: "1:1",
+                },
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", COMPATIBLE_SCHEMA_MIN)
+                .unwrap();
+        }
+
+        // Opening as a reader must NOT wipe the compatible cache before rebuild finishes.
+        let mut reader = open(&live_path).unwrap();
+        assert!(needs_rebuild(&reader).unwrap());
+        let old_title: String = reader
+            .query_row("SELECT title FROM sessions WHERE uid='omp:old'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old_title, "Old Cached Chat");
+        let old_fts: String = reader
+            .query_row(
+                "SELECT s.title FROM sessions s JOIN sessions_fts f ON f.rowid=s.rowid WHERE sessions_fts MATCH 'old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_fts, "Old Cached Chat");
+
+        // Build the replacement in a staging DB, checkpoint it, then atomically swap into live.
+        {
+            let staged = open(&staged_path).unwrap();
+            upsert_session(
+                &staged,
+                &UpsertData {
+                    uid: "omp:new",
+                    agent: "omp",
+                    id: "new",
+                    source: "omp:new.jsonl",
+                    title: "Fresh Rebuilt Chat",
+                    cwd: "E:\\work",
+                    fts_title: None,
+                    project_root: "E:\\work",
+                    worktree_root: "E:\\work",
+                    branch: None,
+                    model: None,
+                    created_ms: 2,
+                    updated_ms: 2,
+                    messages: 2,
+                    last_assistant: "yo",
+                    resume_json: "{}",
+                    body: "fresh rebuilt body",
+                    source_version: "2:2",
+                },
+            )
+            .unwrap();
+            let _ = staged.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+        swap_from_staged(&mut reader, &staged_path).unwrap();
+
+        assert!(!needs_rebuild(&reader).unwrap());
+        let count: i64 = reader
+            .query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let new_fts: String = reader
+            .query_row(
+                "SELECT s.title FROM sessions s JOIN sessions_fts f ON f.rowid=s.rowid WHERE sessions_fts MATCH 'rebuilt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_fts, "Fresh Rebuilt Chat");
     }
 }

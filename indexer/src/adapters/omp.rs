@@ -98,8 +98,9 @@ fn parent_uuid(raw: &str) -> &str {
     stem.rsplit_once('_').map_or(stem, |(_, id)| id)
 }
 
-/// Reads the last real JSON record of `file` (skipping `session`, `title`, and `session_exit` markers) by
-/// scanning widening tail windows up to 2 MiB, returning `(timestamp_ms, runtime_version)`.
+/// Reads the last timestamped real JSON record of `file` (skipping `session`, `title`, `session_exit`,
+/// and any record lacking a valid `timestamp`) by scanning widening tail windows up to 2 MiB, returning
+/// `(timestamp_ms, runtime_version)`.
 fn read_tail_real_entry(mut file: &std::fs::File) -> (Option<i64>, Option<String>) {
     let Ok(len) = file.metadata().map(|m| m.len()) else { return (None, None) };
     for window in [16_384u64, 262_144, 2_097_152] {
@@ -107,7 +108,7 @@ fn read_tail_real_entry(mut file: &std::fs::File) -> (Option<i64>, Option<String
         if file.seek(SeekFrom::Start(start)).is_err() {
             return (None, None);
         }
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity((len - start) as usize);
         if file.read_to_end(&mut buf).is_err() {
             return (None, None);
         }
@@ -120,9 +121,9 @@ fn read_tail_real_entry(mut file: &std::fs::File) -> (Option<i64>, Option<String
                 Some("custom") if v.get("customType").and_then(Value::as_str) == Some("session_exit") => continue,
                 _ => {}
             }
-            let ts = get_ts(&v);
+            let Some(ts) = get_ts(&v) else { continue };
             let ver = v.get("runtime").and_then(|r| r.get("version")).and_then(Value::as_str).map(str::to_owned);
-            return (ts, ver);
+            return (Some(ts), ver);
         }
         if start == 0 {
             break;
@@ -245,11 +246,8 @@ fn collapse_with_forks(candidates: Vec<Candidate>) -> (Vec<Candidate>, HashMap<S
         let Some(p) = cand else { continue };
         if rewind_children.get(&p).copied().unwrap_or(0) != 1 { continue; }
         let Some(child_ts) = heads[i].as_ref().and_then(|h| h.session_ts) else { continue };
-        let parent_stopped = match tail_real_ts(p) {
-            Some(pl) => pl <= child_ts,
-            None => true,
-        };
-        if parent_stopped {
+        // Conservatively keep separate if parent's last real timestamp cannot be determined.
+        if matches!(tail_real_ts(p), Some(pl) if pl <= child_ts) {
             moved[i] = Some(p);
         }
     }
@@ -861,5 +859,44 @@ mod tests {
         }
         assert_eq!(titles.len(), 6);
         assert_eq!(titles["C3"], "Unrelated Chat");
+    }
+
+    #[test]
+    fn trailing_timestampless_entry_does_not_hide_active_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sess = tmp.path().join(".omp/agent/sessions/proj");
+        std::fs::create_dir_all(&sess).unwrap();
+
+        // Parent P has a real message AFTER child C's session_ts, followed by a custom entry with no timestamp.
+        let p = sess.join("2026-11-25T01-00-00-000Z_P1.jsonl");
+        let c = sess.join("2026-11-25T02-00-00-000Z_C1.jsonl");
+        std::fs::write(&p, concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"P1\",\"timestamp\":\"2026-11-25T01:00:00Z\",\"cwd\":\"E:\\\\work\"}\n",
+            "{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-11-25T01:05:00Z\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+            "{\"type\":\"message\",\"id\":\"e2\",\"timestamp\":\"2026-11-25T03:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"continued\"}}\n",
+            "{\"type\":\"custom\",\"customType\":\"marker\",\"id\":\"m1\"}\n",
+        )).unwrap();
+        std::fs::write(&c, format!(concat!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"C1\",\"timestamp\":\"2026-11-25T02:00:00Z\",\"cwd\":\"E:\\\\work\",\"parentSession\":{}}}\n",
+            "{{\"type\":\"message\",\"id\":\"e1\",\"timestamp\":\"2026-11-25T01:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n",
+            "{{\"type\":\"message\",\"id\":\"c1\",\"timestamp\":\"2026-11-25T02:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"branch\"}}}}\n",
+        ), serde_json::to_string(&p.to_string_lossy()).unwrap())).unwrap();
+
+        // Parent P2 has NO timestamped entries at all -> conservatively stay separate.
+        let p2 = sess.join("2026-11-26T01-00-00-000Z_P2.jsonl");
+        let c2 = sess.join("2026-11-26T02-00-00-000Z_C2.jsonl");
+        std::fs::write(&p2, concat!(
+            "{\"type\":\"session\",\"version\":3,\"id\":\"P2\",\"timestamp\":\"2026-11-26T01:00:00Z\",\"cwd\":\"E:\\\\work\"}\n",
+            "{\"type\":\"message\",\"id\":\"u1\",\"message\":{\"role\":\"user\",\"content\":\"no ts\"}}\n",
+        )).unwrap();
+        std::fs::write(&c2, format!(concat!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"C2\",\"timestamp\":\"2026-11-26T02:00:00Z\",\"cwd\":\"E:\\\\work\",\"parentSession\":{}}}\n",
+            "{{\"type\":\"message\",\"id\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"no ts\"}}}}\n",
+            "{{\"type\":\"message\",\"id\":\"u2\",\"timestamp\":\"2026-11-26T02:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"child\"}}}}\n",
+        ), serde_json::to_string(&p2.to_string_lossy()).unwrap())).unwrap();
+
+        let mut adapter = OmpAdapter::default();
+        let cands = adapter.candidates(tmp.path()).unwrap();
+        assert_eq!(cands.len(), 4);
     }
 }

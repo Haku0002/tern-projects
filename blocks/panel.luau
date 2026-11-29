@@ -485,7 +485,7 @@ local function remember_width(s: any)
 	local gen = s.width_gen
 	tern.timer(300, function()
 		local cols = s.cols
-		if s.width_gen ~= gen or not s.fitted or s.checking or s.collapsed or s.sizing or not cols or cols < store.MIN_WIDTH or not live(s) then return end
+		if s.width_gen ~= gen or not s.fitted or s.checking or s.collapsed or s.sizing or not cols or cols < 1 or not live(s) then return end
 		open_window_url(s, "tern-projects://sidebar?state=resized&pane=" .. tostring(s.cx.pane) .. "&cols=" .. tostring(math.floor(cols)))
 	end)
 end
@@ -2289,7 +2289,7 @@ local panel: BlockDef<any> = {
 		elseif not known then
 			-- The first width Tern reports to a block restored by a plugin reload: fit to it.
 			fit_soon(s)
-		elseif not s.collapsed and cols >= store.MIN_WIDTH then
+		elseif not s.collapsed and cols >= 1 then
 			remember_width(s)
 		end
 	end,

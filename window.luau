@@ -62,7 +62,7 @@ local sidebar_tabs: { [number]: boolean } = {}
 local parked_count = 0
 -- Whether this window already explained how to bring a hidden sidebar back.
 local hint_shown = false
-local sync_panels: (WindowCx, number?) -> ()
+local sync_panels: (WindowCx, number?, boolean?) -> ()
 
 -- Query parameter `name` of `q`, percent-decoded; nil when absent.
 local function param(q: string, name: string): string?
@@ -318,26 +318,39 @@ local function extract_session_id(cmd: string): string?
 	if is_fork_command(cmd) then
 		return nil
 	end
-	local jl_pos = string.find(cmd, ".jsonl", 1, true)
-	if jl_pos ~= nil then
+	local search_from = 1
+	for _ = 1, 8 do
+		local jl_pos = string.find(cmd, ".jsonl", search_from, true)
+		if jl_pos == nil then
+			break
+		end
 		local slice = string.sub(cmd, math.max(1, jl_pos - 200), jl_pos + 5)
 		local jl = string.match(slice, "([%w_%-]+)%.jsonl")
 		if jl ~= nil then
 			return string.match(jl, "Z_([%w_%-]+)$") or jl
 		end
+		search_from = jl_pos + 6
 	end
-	local res_pos = string.find(cmd, "resume", 1, true)
-	if res_pos ~= nil then
+	search_from = 1
+	for _ = 1, 8 do
+		local res_pos = string.find(cmd, "resume", search_from, true)
+		if res_pos == nil then
+			break
+		end
 		local slice = string.sub(cmd, math.max(1, res_pos - 4), math.min(#cmd, res_pos + 160))
-		return string.match(slice, "%-%-resume%s+['\"]?([%w_%-]+)['\"]?")
+		local id = string.match(slice, "%-%-resume%s+['\"]?([%w_%-]+)['\"]?")
 			or string.match(slice, "%sresume%s+['\"]?([%w_%-]+)['\"]?")
+		if id ~= nil then
+			return id
+		end
+		search_from = res_pos + 6
 	end
 	return nil
 end
 
 -- Fallback when `chats.open` does not know `uid` (e.g. a pane started outside the sidebar, or whose uid
--- shifted after a rewind chain collapsed): finds a live pane in this window running any session in `sessions`.
-local function live_session_pane(cx: WindowCx, uid: string?, cwd: string, title: string?, sessions: { string }?): PaneInfo?
+-- shifted after a rewind chain collapsed): pure lookup for a live pane running any session in `sessions`.
+local function live_session_pane(cx: WindowCx, sessions: { string }?): PaneInfo?
 	if sessions == nil or #sessions == 0 then
 		return nil
 	end
@@ -351,10 +364,7 @@ local function live_session_pane(cx: WindowCx, uid: string?, cwd: string, title:
 			local ag = agents[p.pane]
 			local cmd = if ag ~= nil and type(ag.command) == "string" then ag.command elseif p.running ~= nil then p.running.line else nil
 			local sid = if cmd ~= nil then extract_session_id(cmd) else nil
-			if sid ~= nil and wanted[sid] and (p.cwd == nil or p.cwd == "" or same_dir(p.cwd, cwd)) then
-				if uid ~= nil then
-					remember(uid, p.pane, cwd, title)
-				end
+			if sid ~= nil and wanted[sid] then
 				return p
 			end
 		end
@@ -469,11 +479,12 @@ end
 
 -- Opens a chat for the panel `sidebar` at `req.place`. A chat that already runs is shown, never started
 -- again; otherwise it launches beside the tab's main pane (or the sidebar while the tab has no chat).
-local function open_session_in_layout(cx: WindowCx, sidebar: PaneInfo, req: OpenRequest)
+local function open_session_in_layout(cx: WindowCx, sidebar: PaneInfo, req: OpenRequest, resolved_existing: PaneInfo?)
 	local tab = sidebar.tab :: number
 	local main = main_pane(cx, tab)
 	local uid = req.uid
-	local existing = (if uid ~= nil then open_pane(cx, uid, req.cwd) else nil) or live_session_pane(cx, uid, req.cwd, req.title, req.sessions)
+	local from_open = if resolved_existing == nil and uid ~= nil then open_pane(cx, uid, req.cwd) else nil
+	local existing = resolved_existing or from_open or live_session_pane(cx, req.sessions)
 	local ok, result = pcall(function(): number?
 		if existing ~= nil then
 			return if show_open(cx, existing, sidebar.pane, main, req.place) then existing.pane else nil
@@ -486,8 +497,16 @@ local function open_session_in_layout(cx: WindowCx, sidebar: PaneInfo, req: Open
 		return
 	end
 	local pane = result :: number
-	if uid ~= nil and existing == nil then
-		remember(uid, pane, req.cwd, req.title)
+	if uid ~= nil then
+		if existing == nil then
+			remember(uid, pane, req.cwd, req.title)
+		else
+			local entry = open_chats()[uid]
+			if type(entry) ~= "table" or entry.pane ~= pane then
+				local remembered_cwd = if existing.cwd ~= nil and existing.cwd ~= "" then existing.cwd else req.cwd
+				remember(uid, pane, remembered_cwd, req.title)
+			end
+		end
 	end
 	finish_open(cx, sidebar, main, pane, req.place)
 end
@@ -524,10 +543,10 @@ end
 -- carries on there, so the two diverge and the chat shows up twice. That chat is left where it runs.
 local function open_chat(cx: WindowCx, sidebar: PaneInfo, req: OpenRequest)
 	local sessions = req.sessions
-	local already = (req.uid ~= nil and open_pane(cx, req.uid, req.cwd) ~= nil)
-		or live_session_pane(cx, req.uid, req.cwd, req.title, sessions) ~= nil
-	if sessions == nil or already then
-		open_session_in_layout(cx, sidebar, req)
+	local existing = (if req.uid ~= nil then open_pane(cx, req.uid, req.cwd) else nil)
+		or live_session_pane(cx, sessions)
+	if sessions == nil or existing ~= nil then
+		open_session_in_layout(cx, sidebar, req, existing)
 		return
 	end
 	local sidebar_pane = sidebar.pane
@@ -593,7 +612,7 @@ end
 
 -- Tracks tiled sidebars, docks sidebars Tern dealt back from the deck, and pushes live open/parked pane state
 -- plus each tab's active chat directory to this window's sidebars whenever anything changed.
-sync_panels = function(cx: WindowCx, force_pane: number?)
+sync_panels = function(cx: WindowCx, force_pane: number?, do_reconcile: boolean?)
 	sync_gen += 1
 	sync_scheduled = false
 	local all_panes = cx.session:panes()
@@ -613,6 +632,9 @@ sync_panels = function(cx: WindowCx, force_pane: number?)
 				tabs[p.tab] = true
 			end
 		end
+	end
+	if do_reconcile then
+		reconcile(cx, pane_by_id)
 	end
 
 	local agents = agent_map(cx)
@@ -1173,7 +1195,6 @@ end
 
 tern.on("window_start", function(cx: WindowCx)
 	migrate_keybinds(cx)
-	reconcile(cx)
 	local is_rail_style = store.collapse_style() == "rail"
 	local collapsed = store.get(store.COLLAPSED_KEY) == true
 	for _, p in cx.session:panes() do
@@ -1184,7 +1205,7 @@ tern.on("window_start", function(cx: WindowCx)
 			end
 		end
 	end
-	sync_panels(cx)
+	sync_panels(cx, nil, true)
 end)
 
 tern.command({
@@ -1330,8 +1351,7 @@ local function schedule_sync()
 		end
 		sync_scheduled = false
 		if later ~= nil then
-			reconcile(later)
-			sync_panels(later)
+			sync_panels(later, nil, true)
 		end
 	end)
 end

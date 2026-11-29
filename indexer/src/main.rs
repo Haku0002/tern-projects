@@ -120,7 +120,7 @@ fn run_index(db_path: &Path, home: &Path) {
         }
     };
 
-    let conn = match db::open(db_path) {
+    let mut conn = match db::open(db_path) {
         Ok(c) => c,
         Err(e) => {
             println!("{}", json!({"error": e.to_string()}));
@@ -133,12 +133,83 @@ fn run_index(db_path: &Path, home: &Path) {
         .and_then(|l| l.custom_titles().ok())
         .unwrap_or_default();
     let t0 = Instant::now();
+    let needs_rebuild = db::needs_rebuild(&conn).unwrap_or(false);
+
+    let (scanned, changed, removed, errors) = if needs_rebuild {
+        let staged_path = db_path.with_extension("rebuild.sqlite");
+        cleanup_staged(&staged_path);
+        let staged_conn = match db::open(&staged_path) {
+            Ok(c) => c,
+            Err(e) => {
+                cleanup_staged(&staged_path);
+                println!("{}", json!({"error": e.to_string()}));
+                std::process::exit(1);
+            }
+        };
+        let stats = index_into(&staged_conn, home, &custom_titles);
+        // Preserve any chat renames made while the staging rebuild was scanning.
+        if let Ok(latest_titles) = library::Library::open(db_path).and_then(|l| l.custom_titles()) {
+            for (uid, title) in &latest_titles {
+                if custom_titles.get(uid) != Some(title) {
+                    let _ = staged_conn.execute(
+                        "UPDATE sessions_fts SET title = ?1 WHERE rowid = (SELECT rowid FROM sessions WHERE uid = ?2)",
+                        rusqlite::params![title, uid],
+                    );
+                }
+            }
+            for uid in custom_titles.keys() {
+                if !latest_titles.contains_key(uid) {
+                    let _ = staged_conn.execute(
+                        "UPDATE sessions_fts SET title = (SELECT title FROM sessions WHERE uid = ?1) WHERE rowid = (SELECT rowid FROM sessions WHERE uid = ?1)",
+                        rusqlite::params![uid],
+                    );
+                }
+            }
+        }
+        let _ = staged_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;");
+        drop(staged_conn);
+        let swap_res = db::swap_from_staged(&mut conn, &staged_path);
+        cleanup_staged(&staged_path);
+        if let Err(e) = swap_res {
+            println!("{}", json!({"error": e.to_string()}));
+            std::process::exit(1);
+        }
+        stats
+    } else {
+        index_into(&conn, home, &custom_titles)
+    };
+
+    let ms = t0.elapsed().as_millis() as u64;
+    println!(
+        "{}",
+        json!({
+            "scanned": scanned,
+            "changed": changed,
+            "removed": removed,
+            "ms": ms,
+            "errors": errors
+        })
+    );
+}
+
+fn cleanup_staged(staged_path: &Path) {
+    let _ = std::fs::remove_file(staged_path);
+    let _ = std::fs::remove_file(staged_path.with_extension("init.lock"));
+    let base = staged_path.as_os_str().to_string_lossy();
+    let _ = std::fs::remove_file(format!("{base}-wal"));
+    let _ = std::fs::remove_file(format!("{base}-shm"));
+}
+
+fn index_into(
+    conn: &rusqlite::Connection,
+    home: &Path,
+    custom_titles: &HashMap<String, String>,
+) -> (usize, usize, usize, Vec<serde_json::Value>) {
     let mut scanned: usize = 0;
     let mut changed: usize = 0;
     let mut removed: usize = 0;
     let mut errors: Vec<serde_json::Value> = Vec::new();
     let mut git_cache: HashMap<String, git::GitInfo> = HashMap::new();
-
     let mut adapters: Vec<Box<dyn Adapter>> = vec![
         Box::new(adapters::claude::ClaudeAdapter),
         Box::new(adapters::codex::CodexAdapter),
@@ -262,19 +333,7 @@ fn run_index(db_path: &Path, home: &Path) {
             }
         }
     }
-
-    let ms = t0.elapsed().as_millis() as u64;
-    println!(
-        "{}",
-        json!({
-            "scanned": scanned,
-            "changed": changed,
-            "removed": removed,
-            "ms": ms,
-            "errors": errors
-        })
-    );
-
+    (scanned, changed, removed, errors)
 }
 
 fn emit(result: Result<serde_json::Value>) {

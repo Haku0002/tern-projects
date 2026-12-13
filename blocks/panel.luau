@@ -110,6 +110,15 @@ local function display_path(path: string, budget: number): string
 	end
 	return "…/" .. rest
 end
+-- Recents scope: the key of the list a snapshot would show, so rows of the previous scope (or folder) never
+-- appear under a new one while its snapshot runs.
+local function recent_key(s: any): string
+	return if s.recent_filter == "folder" then "folder:" .. s.ctx_cwd else "all"
+end
+local function reveal_recents(s: any)
+	local idx = table.find(s.order, "h:recent")
+	if idx then s.page = math.floor((idx - 1) / PAGE) end
+end
 
 -- Rows -----------------------------------------------------------------------------------
 
@@ -170,8 +179,13 @@ local function rebuild(s: any)
 				if (p.count or 0) > shown and (s.more[key] or #chats <= shown) then add(key .. ":older", "older", p, key) end
 			end
 		end
-		add("h:recent", "header", {label = "Recents"})
-		if s.loaded and #s.recent == 0 then add("recent:none", "note", {label = "No chats yet"}) end
+		add("h:recent", "header", {label = "Recents", filter = s.recent_filter})
+		local rkey = recent_key(s)
+		if s.recent_scope ~= rkey then
+			add("recent:wait", "note", {label = if s.recent_error == rkey then "Couldn't load chats" else "Loading chats…"})
+		elseif s.loaded and #s.recent == 0 then
+			add("recent:none", "note", {label = if s.recent_filter == "folder" then "No chats in this folder yet" else "No chats yet"})
+		end
 		for _, chat in s.recent do add("recent:" .. chat.uid, "session", chat) end
 	elseif s.mode == "search" then
 		for _, chat in s.results do add("search:" .. chat.uid, "session", chat) end
@@ -201,6 +215,7 @@ end
 local reload: (any) -> ()
 local action: (any, string, string?) -> ()
 local end_launch_wait: (any) -> ()
+local follow_preview: (any) -> ()
 local LAUNCH_TIMEOUT = {["launch-plan"] = 15000, harnesses = 65000}
 end_launch_wait = function(s: any)
 	for _, timer in s.launch_timers or {} do pcall(function() timer:cancel() end) end
@@ -312,16 +327,31 @@ reload = function(s: any)
 	local gen = s.gen
 	local function accept(data: any, err: string?)
 		if not live(s) or s.gen ~= gen then return end
+		local key = recent_key(s)
 		s.loading = false
-		if err then s.error = err; s.error_reload = true else
+		if err then
+			s.error = err; s.error_reload = true
+			if s.mode == "projects" and s.recent_pending == key then
+				s.recent, s.recent_scope = {}, nil
+				s.recent_error = key; s.recent_pending = nil; rebuild(s)
+			end
+		else
 			s.error = nil; s.loaded = true
 			if s.mode == "search" then s.results = data.sessions or {}; s.total = data.total or 0
-			else s.projects = data.projects or {}; s.pinned = data.pinned or {}; s.recent = data.recent or {}; s.settings = data.settings or s.settings; s.ignored_sources = data.ignored_sources or s.ignored_sources end
+			else
+				s.projects = data.projects or {}; s.pinned = data.pinned or {}; s.settings = data.settings or s.settings; s.ignored_sources = data.ignored_sources or s.ignored_sources
+				-- Only this scope's answer may replace its rows; a stale or mismatched reply is dropped.
+				if s.mode == "projects" and s.recent_pending == key then
+					s.recent = data.recent or {}; s.recent_scope = key; s.recent_error = nil; s.recent_pending = nil
+				end
+			end
 			rebuild(s)
 			if s.search_edge and s.mode == "search" then
 				s.sel = s.order[if s.search_edge == "last" then #s.order else 1]
 				s.search_edge = nil
 			end
+			-- A rebuild or page change can move the selection without input; the drawer follows it.
+			follow_preview(s)
 		end
 		s.cx:render()
 	end
@@ -343,7 +373,18 @@ reload = function(s: any)
 		if s.project_id then table.insert(args, "--project-id"); table.insert(args, s.project_id) end
 		cli.run(args, cli.TIMEOUT_QUERY, accept)
 	else
-		cli.request({op = "snapshot", view = s.view, per = 25, recent = 15}, accept)
+		local key = recent_key(s)
+		if s.recent_scope ~= key then
+			-- Never show the previous scope's chats under the new scope while its snapshot runs; dropping the
+			-- cached scope keeps the rows "loading" until this scope's own answer lands.
+			s.recent, s.recent_error, s.recent_scope = {}, nil, nil
+			rebuild(s)
+		end
+		s.recent_pending = if s.mode == "projects" then key else nil
+		local payload: any = {op = "snapshot", view = s.view, per = 25, recent = 15}
+		-- This folder reuses Search's Worktree scope in the backend.
+		if s.recent_filter == "folder" then payload.recent_cwd = s.ctx_cwd end
+		cli.request(payload, accept)
 		if s.mode == "settings" then
 			cli.request({op = "archived", limit = 1, offset = 0}, function(data, err)
 				if not live(s) or err or not data then return end
@@ -409,6 +450,110 @@ local function copy(s: any, text: string, what: string)
 	if text == "" then return end
 	s.cx:copy(text)
 	toast(s, "success", "Copied " .. what)
+end
+-- The sidebar's folder changed: only Recents' This folder list reloads; open dialogs and the page stay.
+local function folder_changed(s: any)
+	if s.mode ~= "projects" or s.recent_filter ~= "folder" then return end
+	-- The old folder's chats leave the list: drop their selection (which would move the page to a neighbor)
+	-- and their row menu (whose actions would find no row).
+	if s.sel and string.sub(s.sel, 1, 7) == "recent:" then s.sel = nil end
+	if s.menu and s.menu.target and string.sub(s.menu.target, 1, 7) == "recent:" then s.menu = nil end
+	reload(s)
+end
+
+-- Chat preview -------------------------------------------------------------------------------
+-- A read-only drawer over the lower part of the panel; while open it follows the selection.
+local PREVIEW_DELAY = 150 -- ms; arrowing through the list fetches only the chat it settles on
+local function previewable(chat: any): boolean
+	return chat ~= nil and (chat.agent == "omp" or chat.agent == "claude")
+end
+local function preview_title(title: any): string
+	return if type(title) == "string" and title ~= "" then title else "Chat preview"
+end
+-- One transcript request per panel: while it runs, only the newest wanted chat is remembered and
+-- fetched when the answer lands. The drawer keeps the chat it shows until a new transcript arrives.
+local function fetch_preview(s: any)
+	local p = s.preview
+	if s.preview_busy or not p.pending then return end
+	local chat = p.pending
+	p.pending = nil
+	-- The panel owns the slot: an answer for a drawer closed meanwhile still frees it.
+	s.preview_busy = true
+	p.seq += 1
+	local seq = p.seq
+	cli.request({op = "transcript", uid = chat.uid}, function(data, err)
+		if not live(s) then return end
+		s.preview_busy = false
+		-- A cleared drawer or a newer wanted chat drops this answer; seq also drops reopened ones.
+		if s.preview == p and p.seq == seq and p.want == chat.uid then
+			local ok = err == nil and type(data) == "table" and type(data.turns) == "table"
+			p.agent = chat.agent
+			-- The row's title carries a rename; the backend only knows the indexed one.
+			p.title = if type(chat.title) == "string" and chat.title ~= "" then chat.title
+				elseif ok and type(data.title) == "string" and data.title ~= "" then data.title
+				else preview_title(nil)
+			p.data = if ok then data else nil
+			p.error = if ok then nil else (err or "The backend returned no transcript.")
+			p.hint = nil
+			s.cx:render()
+		end
+		if s.preview and s.preview.pending then fetch_preview(s) end
+	end)
+end
+local function load_preview(s: any, chat: any, delay: number?)
+	local p = s.preview
+	p.pending = chat
+	p.want = chat.uid
+	p.hint = nil
+	if delay then
+		tern.timer(delay, function()
+			if not live(s) or s.preview ~= p or p.pending ~= chat then return end
+			fetch_preview(s)
+		end)
+	else
+		fetch_preview(s)
+	end
+end
+local function close_preview(s: any)
+	s.preview = nil
+end
+-- The drawer no longer shows a chat: drop what it shows and anything still on its way.
+local function clear_preview(s: any)
+	local p = s.preview
+	if not p or (p.want == nil and p.pending == nil and p.data == nil and p.error == nil) then return end
+	p.seq += 1
+	p.want = nil
+	p.pending = nil
+	p.data = nil
+	p.error = nil
+	p.agent = nil
+	p.title = preview_title(nil)
+	p.hint = "No chat selected."
+end
+-- Space, the dock button and the menu open the drawer on `chat`, or close it when it already shows that chat.
+local function toggle_preview(s: any, chat: any)
+	if s.preview and s.preview.want == chat.uid then close_preview(s); return end
+	if not previewable(chat) then toast(s, "info", "Preview is available for OMP and Claude Code chats"); return end
+	if not s.preview then
+		-- Opening shrinks the list; bring the selected row back into view above the drawer.
+		s.preview = {seq = 0, title = preview_title(chat.title), agent = chat.agent, reveal = true}
+		local p = s.preview
+		tern.timer(50, function()
+			if not live(s) or s.preview ~= p then return end
+			p.reveal = nil
+			s.cx:render()
+		end)
+	end
+	load_preview(s, chat)
+end
+follow_preview = function(s: any)
+	if not s.preview then return end
+	local row = s.rows[s.sel or ""]
+	-- A project row or no selection at all leaves nothing to follow: stale text must not stay.
+	if not row or row.kind ~= "session" then clear_preview(s); return end
+	-- Other harnesses still replace the shown chat, with the backend's "not available" notice.
+	if row.ref.uid == s.preview.want then return end
+	load_preview(s, row.ref, PREVIEW_DELAY)
 end
 
 -- Sidebar ------------------------------------------------------------------------------------
@@ -973,7 +1118,8 @@ local function menu_entries(s: any, key: string): {string}
 		for _, id in {"-", "close-parked-tile", "close-idle-parked", "close-all-parked…"} do table.insert(out, id) end
 		return out
 	elseif row.kind == "session" then
-		local out = {"open-in-main", "split-right", "split-down", "open-in-new-tab"}
+		local out = {"open-in-main", "split-right", "split-down", "open-in-new-tab", "open-in-new-window"}
+		if previewable(row.ref) then table.insert(out, "preview") end
 		if can_fork(row.ref) then
 			for _, id in {"-", "fork-chat", "fork-in-split-right", "fork-in-split-down", "fork-in-new-tab"} do
 				table.insert(out, id)
@@ -1002,8 +1148,8 @@ local function menu_entries(s: any, key: string): {string}
 		end
 		return out
 	elseif row.kind == "project" then
-		if s.view == "mine" then return {"new-chat", "new-chat-in-split-right", "new-chat-in-split-down", "new-chat-with…", "-", "edit-project…", "remove-project…", "-", "panel-options"} end
-		local entries = {"new-chat", "new-chat-in-split-right", "new-chat-in-split-down", "new-chat-with…", "-", "save-as-project…"}
+		if s.view == "mine" then return {"new-chat", "new-chat-in-split-right", "new-chat-in-split-down", "new-chat-in-new-window", "new-chat-with…", "-", "edit-project…", "remove-project…", "-", "panel-options"} end
+		local entries = {"new-chat", "new-chat-in-split-right", "new-chat-in-split-down", "new-chat-in-new-window", "new-chat-with…", "-", "save-as-project…"}
 		if (row.ref.root or "") ~= "" then table.insert(entries, "ignore-source-folder…") end
 		table.insert(entries, "-")
 		table.insert(entries, "panel-options")
@@ -1027,6 +1173,8 @@ local MENU_META: {[string]: any} = {
 	["split-right"] = {label = "Split Right", icon = "split", hint = {MOD_KEY, "enter"}},
 	["split-down"] = {label = "Split Down", icon = "split-down"},
 	["open-in-new-tab"] = {label = "Open in New Tab", icon = "tabs-h", hint = {"shift", MOD_KEY, "enter"}},
+	["open-in-new-window"] = {label = "Open in New Window", icon = "open"},
+	["preview"] = {label = "Preview", icon = "eye", hint = {"space"}},
 	["fork-chat"] = {label = "Fork chat", icon = "code", hint = {MOD_KEY, "b"}},
 	["fork-in-split-right"] = {label = "Fork in Split Right", icon = "split", hint = {"shift", MOD_KEY, "b"}},
 	["fork-in-split-down"] = {label = "Fork in Split Down", icon = "split-down"},
@@ -1050,6 +1198,7 @@ local MENU_META: {[string]: any} = {
 	["new-chat"] = {label = "New chat", icon = "pen", hint = {MOD_KEY, "n"}},
 	["new-chat-in-split-right"] = {label = "New chat in Split Right", icon = "split"},
 	["new-chat-in-split-down"] = {label = "New chat in Split Down", icon = "split-down"},
+	["new-chat-in-new-window"] = {label = "New chat in New Window", icon = "open"},
 	["search-options"] = {label = "Search options…", icon = "sliders", hint = {"shift", "f10"}},
 	["panel-options"] = {label = "Panel options…", icon = "sliders"},
 	["new-chat-with…"] = {label = "New chat with…", icon = "sparkle", hint = {"shift", MOD_KEY, "n"}},
@@ -1066,6 +1215,8 @@ local MENU_META: {[string]: any} = {
 	["filter-project=all"] = {label = "Clear project filter", icon = "x"},
 	["sort=updated"] = {label = "Sort: Newest", icon = "clock"},
 	["sort=relevance"] = {label = "Sort: Best match", icon = "sparkle"},
+	["recent=folder"] = {label = "Recents: This folder", icon = "folder"},
+	["recent=all"] = {label = "Recents: All chats", icon = "layers"},
 }
 local function menu_row_kind(kind: string?): boolean
 	return kind == "session" or kind == "project" or kind == "parked"
@@ -1076,8 +1227,8 @@ local function open_menu(s: any, key: string?)
 		local ids = if s.mode == "search"
 			then {"scope=workspace", "scope=repository", "scope=all", "-", "filter", "filter-project=all", "-", "sort=updated", "sort=relevance"}
 			elseif #(s.parked or {}) > 0
-			then {"new-chat", "new-chat-in-split-right", "new-chat-in-split-down", "new-chat-with…", "create", "-", "close-idle-parked", "close-all-parked…", "-", "refresh"}
-			else {"new-chat", "new-chat-in-split-right", "new-chat-in-split-down", "new-chat-with…", "create", "-", "refresh"}
+			then {"new-chat", "new-chat-in-split-right", "new-chat-in-split-down", "new-chat-in-new-window", "new-chat-with…", "create", "-", "close-idle-parked", "close-all-parked…", "-", "recent=folder", "recent=all", "-", "refresh"}
+			else {"new-chat", "new-chat-in-split-right", "new-chat-in-split-down", "new-chat-in-new-window", "new-chat-with…", "create", "-", "recent=folder", "recent=all", "-", "refresh"}
 		s.menu = {ids = ids, selected = ids[1], title = if s.mode == "search" then "Search options" else "Projects"}
 		return
 	end
@@ -1513,13 +1664,14 @@ local function close_all_parked_or_confirm(s: any)
 	open_window_url(s, "tern-projects://pane?op=close-all-parked")
 end
 -- Session actions that open the chat, by where the window places it; "resume" (the dock button) is Open in Main.
-local OPEN_PLACES: {[string]: string} = {resume = "main", ["open-in-main"] = "main", ["split-right"] = "right", ["split-down"] = "down", ["open-in-new-tab"] = "tab"}
+local OPEN_PLACES: {[string]: string} = {resume = "main", ["open-in-main"] = "main", ["split-right"] = "right", ["split-down"] = "down", ["open-in-new-tab"] = "tab", ["open-in-new-window"] = "window"}
 local FORK_PLACES: {[string]: string} = {["fork-chat"] = "main", ["fork-in-split-right"] = "right", ["fork-in-split-down"] = "down", ["fork-in-new-tab"] = "tab"}
 -- New-chat actions by where the new chat opens.
-local NEW_CHAT_PLACES: {[string]: string} = {["new-chat"] = "main", ["new-chat-with…"] = "main", ["new-chat-in-split-right"] = "right", ["new-chat-in-split-down"] = "down"}
+local NEW_CHAT_PLACES: {[string]: string} = {["new-chat"] = "main", ["new-chat-with…"] = "main", ["new-chat-in-split-right"] = "right", ["new-chat-in-split-down"] = "down", ["new-chat-in-new-window"] = "window"}
 local function chat_action(s: any, act: string, chat: any)
 	if OPEN_PLACES[act] then resume(s, chat, OPEN_PLACES[act])
 	elseif FORK_PLACES[act] then fork_chat(s, chat, FORK_PLACES[act])
+	elseif act == "preview" then toggle_preview(s, chat)
 	elseif act == "park-chat-pane" then
 		local lv = live_for_chat(s, chat)
 		if lv and not lv.parked then open_window_url(s, "tern-projects://pane?op=park&pane=" .. tostring(lv.pane)) end
@@ -1579,6 +1731,7 @@ local function row_action(s: any, act: string, key: string)
 end
 action = function(s: any, act: string, value: string?)
 	if act == "dismiss-error" then s.error = nil; return end
+	if act == "preview-close" then close_preview(s); return end
 	if act == "cancel-launch" then
 		if s.launch_pending then cancel_flow(s); toast(s, "info", "New chat cancelled") end
 		return
@@ -1599,6 +1752,14 @@ action = function(s: any, act: string, value: string?)
 		if value == s.view then return end
 		-- The other view's groups have a different shape; never render them under the new view.
 		cancel_flow(s); s.view = value; s.projects = {}; s.page = 0; s.sel = nil; s.loaded = false; rebuild(s); reload(s)
+	elseif act == "recent" then
+		local filter = if value == "folder" then "folder" else "all"
+		if filter == s.recent_filter then return end
+		s.recent_filter = filter
+		store.set(store.RECENTS_KEY, filter)
+		reload(s)
+		-- The toggle lives in the Recents header: follow it instead of jumping to the list top.
+		reveal_recents(s)
 	elseif act == "create" then open_editor(s, nil)
 	elseif act == "refresh" then refresh(s)
 	elseif act == "reload" then reload(s)
@@ -1664,8 +1825,10 @@ action = function(s: any, act: string, value: string?)
 		local target_row = s.rows[target_key]
 		if target_row and target_row.kind == "parked" then
 			row_action(s, act, target_key)
-		elseif OPEN_PLACES[act] or FORK_PLACES[act] or act == "rename…" or act == "copy-resume-command" or act == "copy-chat-id" or act == "park-chat-pane" or act == "close-chat-pane" or act == "close-parked-tile" then
+		elseif OPEN_PLACES[act] or FORK_PLACES[act] or act == "preview" or act == "rename…" or act == "copy-resume-command" or act == "copy-chat-id" or act == "park-chat-pane" or act == "close-chat-pane" or act == "close-parked-tile" then
 			-- Native menus name the clicked row; the dock and shortcuts act on the selection.
+			-- A preview follows the selection, so previewing a clicked row selects it.
+			if act == "preview" and target_row then s.sel = target_key end
 			local chat = find_chat(s, target_key)
 			if chat then
 				chat_action(s, act, chat)
@@ -1861,6 +2024,11 @@ local function list_view(s: any): any
 			local btn: any = nil
 			if key == "h:projects" then
 				btn = c.icon_button("plus", "create", "Create project", {variant = "ghost", size = "xs", key = "create"})
+			elseif key == "h:recent" then
+				btn = c.seg({
+					{id = "folder", label = "This folder", title = "Recent chats started in " .. fmt.path(s.ctx_cwd)},
+					{id = "all", label = "All", title = "Recent chats from every folder"},
+				}, s.recent_filter, "recent", {size = "sm", key = "recent-filter"})
 			elseif key == "h:parked" then
 				btn = ui.el("div", {class = "tp-sec-a"}, {
 					c.icon_button("chev", "toggle-parked-fold", if r.folded then "Show parked tiles" else "Fold parked tiles", {variant = "ghost", size = "xs", key = "fold-parked", class = if r.folded then "fold" else "fold open"}),
@@ -1950,7 +2118,8 @@ local function list_view(s: any): any
 		end
 	end
 	local sel_row = s.rows[s.sel or ""]
-	local selected = if sel_row and sel_row.kind ~= "cardbtn" then "main.rows." .. s.sel else nil
+	-- `reveal` drops the selection for one frame: the list scrolls a row into view only when `selected` changes.
+	local selected = if sel_row and sel_row.kind ~= "cardbtn" and not (s.preview and s.preview.reveal) then "main.rows." .. s.sel else nil
 	local empty = if not s.loaded then {ui.span(if s.mode == "search" then "Searching…" else "Loading chats…", "muted")} else nil
 	return ui.node("list", {key = "rows", role = "tern-projects.rows", max = 1, selected = selected, empty = empty}, items)
 end
@@ -2026,6 +2195,7 @@ local function settings_view(s: any): any
 		{"Open chat in main area / toggle project", {"enter"}},
 		{"Open chat in Split Right", {mod, "enter"}},
 		{"Open chat in New Tab", {"shift", mod, "enter"}},
+		{"Preview chat (Projects)", {"space"}},
 		{"Fork chat / Fork in Split Right", {mod, "b"}},
 		{"Rename chat", {"f2"}},
 		{"Close selected parked tile", {"delete"}},
@@ -2126,6 +2296,10 @@ local function dock_view(s: any): any?
 		local acts: {any} = {
 			c.button(if lv and not lv.parked then "Focus" else "Resume", "resume", {variant = "primary", size = "sm", icon = "play", title = "Open in the main area (⏎)"}),
 		}
+		if previewable(r) then
+			local hint = if s.mode == "projects" then "Preview (Space)" else "Preview"
+			table.insert(acts, if narrow then c.icon_button("eye", "preview", hint, {size = "sm"}) else c.button("Preview", "preview", {size = "sm", icon = "eye", title = hint}))
+		end
 		if lv then
 			table.insert(acts, c.button(if narrow then "Close" else (if lv.parked then "Close tile" else "Close pane"), if lv.parked then "close-parked-tile" else "close-chat-pane", {size = "sm", icon = "x"}))
 		else
@@ -2179,7 +2353,7 @@ local function menu_view(s: any): any
 			table.insert(kids, ui.node("rule", {key = "sep" .. tostring(n)}))
 		else
 			local meta = MENU_META[id] or {label = id}
-			local checked = id == "scope=" .. s.scope or id == "sort=" .. s.sort
+			local checked = id == "scope=" .. s.scope or id == "sort=" .. s.sort or id == "recent=" .. s.recent_filter
 			local icon = if checked then "check" else meta.icon
 			table.insert(kids, ui.node("item", {key = id, label = meta.label, icon = icon, tone = meta.tone, hint = meta.hint, role = if meta.tone == "error" then "tern-projects.menu-danger" else "tern-projects.menu-item", actions = {click = "menu=" .. id}}))
 		end
@@ -2222,6 +2396,37 @@ local function rename_view(s: any): any
 		footer,
 	})
 end
+-- Your turns on the right, the agent's on the left.
+local function preview_view(s: any): any
+	local p = s.preview
+	local data = p.data
+	local kids: {any} = {}
+	if p.error then
+		table.insert(kids, ui.el("div", {key = "error", class = "tp-chat-msg agent", text = fmt.error(p.error)}))
+	elseif not data then
+		table.insert(kids, ui.el("div", {key = "loading", class = "tp-chat-meta", text = p.hint or "Loading…"}))
+	else
+		local label = if type(data.label) == "string" then data.label else "Agent"
+		table.insert(kids, ui.el("div", {key = "meta", class = "tp-chat-meta", text = label .. " · " .. fmt.path(tostring(data.cwd or ""))}))
+		local hidden = tonumber(data.hidden) or 0
+		if hidden > 0 then
+			table.insert(kids, ui.el("div", {key = "hidden", class = "tp-chat-meta", text = string.format("%d earlier message%s omitted", hidden, if hidden == 1 then "" else "s")}))
+		end
+		for i, turn in data.turns do
+			local user = turn.role == "user"
+			table.insert(kids, ui.el("div", {key = "t" .. tostring(i), class = "tp-chat-msg " .. (if user then "user" else "agent")}, {
+				ui.el("div", {class = "tp-chat-who", text = if user then "You" else label}),
+				ui.md(turn.markdown),
+			}))
+		end
+		if #data.turns == 0 then table.insert(kids, ui.el("div", {key = "empty", class = "tp-chat-meta", text = "No messages to show."})) end
+	end
+	-- Non-modal: the list above stays clickable, and keys still reach the panel.
+	return ui.node("overlay", {key = "preview", side = "bottom", size = 0.6, head = p.title, icon = fmt.agent_icon(p.agent or ""), ["end"] = "layer.preview.close", aria = "Chat preview", role = "tern-projects.preview"}, {
+		c.icon_button("x", "preview-close", "Close preview (Esc)", {key = "close", variant = "ghost", size = "xs"}),
+		ui.el("div", {key = "chat", class = "tp-chat"}, kids),
+	})
+end
 local function layer_view(s: any): any?
 	if s.editor then
 		local d = s.editor
@@ -2230,8 +2435,10 @@ local function layer_view(s: any): any?
 	end
 	if s.rename then return ui.col({rename_view(s)}) end
 	if s.picker then return ui.col({picker.view(s.picker, s.busy)}) end
-	if s.confirm then return ui.col({confirm_view(s)}) end
-	if s.menu then return ui.col({menu_view(s)}) end
+	local kids: {any} = {}
+	if s.preview and s.mode ~= "settings" then table.insert(kids, preview_view(s)) end
+	if s.confirm then table.insert(kids, confirm_view(s)) elseif s.menu then table.insert(kids, menu_view(s)) end
+	if #kids > 0 then return ui.col(kids) end
 	return nil
 end
 
@@ -2239,9 +2446,10 @@ end
 
 local panel: BlockDef<any> = {
 	init = function(cx, args, saved)
-		local s: any = {cx = cx, mode = args and args[1] or "projects", ctx_cwd = args and args[2] or "", view = "mine", projects = {}, pinned = {}, recent = {}, expanded = {}, more = {}, settings = {icon_style = "color"}, query = tf.new(""), query_all = false, scope = "all", sort = "updated", results = {}, total = 0, offset = 0, page = 0, rows = {}, order = {}, gen = 0, tokens = {}, alive = true, busy = false, indexing = false, loaded = false, archived = {}, open_chats = {}, open_sessions = {}, parked = {}}
+		local s: any = {cx = cx, mode = args and args[1] or "projects", ctx_cwd = args and args[2] or "", view = "mine", projects = {}, pinned = {}, recent = {}, expanded = {}, more = {}, settings = {icon_style = "color"}, query = tf.new(""), query_all = false, scope = "all", sort = "updated", results = {}, total = 0, offset = 0, page = 0, rows = {}, order = {}, gen = 0, tokens = {}, alive = true, busy = false, indexing = false, loaded = false, archived = {}, open_chats = {}, open_sessions = {}, parked = {}, recent_filter = store.recents()}
 		if saved then
 			if saved.view == "mine" or saved.view == "discovered" then s.view = saved.view end
+			if saved.recents == "all" or saved.recents == "folder" then s.recent_filter = saved.recents end
 			if saved.scope == "workspace" or saved.scope == "repository" or saved.scope == "all" then s.scope = saved.scope end
 			if saved.sort == "updated" or saved.sort == "relevance" then s.sort = saved.sort end
 			if type(saved.query) == "string" then tf.set(s.query, saved.query) end
@@ -2275,7 +2483,7 @@ local panel: BlockDef<any> = {
 		tick()
 		return s
 	end,
-	save = function(s) return {mode = s.mode, view = s.view, query = s.query.text, scope = s.scope, sort = s.sort, collapsed = s.collapsed == true, tile = s.tile == true} end,
+	save = function(s) return {mode = s.mode, view = s.view, query = s.query.text, scope = s.scope, sort = s.sort, recents = s.recent_filter, collapsed = s.collapsed == true, tile = s.tile == true} end,
 	-- Width-dependent layout (row previews, icon-only controls) must follow pane resizes; the expanded width
 	-- the user settles on becomes the remembered sidebar width.
 	resize = function(s, cols, _rows, _cx)
@@ -2352,9 +2560,12 @@ local panel: BlockDef<any> = {
 			table.insert(children, list_view(s))
 			local pg = pager(s)
 			if pg then table.insert(children, pg) end
+			-- The drawer covers the lower part: the list keeps the selection above it.
+			if s.preview then table.insert(children, ui.el("div", {key = "preview-space", class = "tp-preview-space"})) end
 		end
 		local result: any = {main = ui.col(children)}
-		if s.mode ~= "settings" then result.dock = dock_view(s) end
+		-- The drawer shows the selected chat, so the dock it would cover is left out.
+		if s.mode ~= "settings" and not s.preview then result.dock = dock_view(s) end
 		result.layer = layer_view(s)
 		return result
 	end,
@@ -2365,7 +2576,13 @@ local panel: BlockDef<any> = {
 			return false
 		end
 		if k.name == "escape" and s.launch_pending then action(s, "cancel-launch", nil); return true end
-		if s.busy then if k.name == "escape" then hide_busy(s) end; return true end
+		if s.busy then
+			if k.name == "escape" then
+				-- Once the busy dialog is hidden, Esc closes the drawer that is still on screen.
+				if s.preview and not (s.confirm or s.picker or s.editor or s.menu or s.rename) then close_preview(s) else hide_busy(s) end
+			end
+			return true
+		end
 		if s.editor then
 			local d = s.editor
 			if d.browser then
@@ -2385,6 +2602,7 @@ local panel: BlockDef<any> = {
 		end
 		if s.confirm then return confirm_key(s, k) end
 		if s.menu then return menu_key(s, k) end
+		if k.name == "escape" and s.preview and s.mode ~= "settings" then close_preview(s); return true end
 		local name = k.name
 		if name == "tab" then
 			local stops = {"mine", "discovered", "search", "settings"}
@@ -2440,6 +2658,8 @@ local panel: BlockDef<any> = {
 			end
 		end
 		if s.mode == "projects" then
+			-- Space previews here only: in Search it types into the query.
+			if name == "space" then action(s, "preview", nil); return true end
 			if name == "left" or name == "right" then
 				local row = s.rows[s.sel or ""]
 				if row and row.kind == "project" then set_expanded(s, s.sel, name == "right"); rebuild(s)
@@ -2528,8 +2748,10 @@ local panel: BlockDef<any> = {
 				s.open_chats = if type(ev.open) == "table" then ev.open else {}
 				s.open_sessions = if type(ev.sessions) == "table" then ev.sessions else {}
 				s.parked = if type(ev.parked) == "table" then ev.parked else {}
-				if type(ev.cwd) == "string" and ev.cwd ~= "" then s.ctx_cwd = ev.cwd end
+				local moved = type(ev.cwd) == "string" and ev.cwd ~= "" and ev.cwd ~= s.ctx_cwd
+				if moved then s.ctx_cwd = ev.cwd end
 				rebuild(s)
+				if moved then folder_changed(s) end
 			elseif string.sub(act, 1, 5) == "open=" then
 				local payload = string.sub(act, 6)
 				local mode, cwd = string.match(payload, "^([^:]+):?(.*)")
@@ -2585,4 +2807,16 @@ local panel: BlockDef<any> = {
 		cx:render()
 	end,
 }
+
+-- An open preview follows the selection, whichever input moved it.
+local handle_key, handle_event = panel.key, panel.event
+panel.key = function(s, k, cx)
+	local handled = handle_key(s, k, cx)
+	follow_preview(s)
+	return handled
+end
+panel.event = function(s, ev, cx)
+	handle_event(s, ev, cx)
+	follow_preview(s)
+end
 return panel

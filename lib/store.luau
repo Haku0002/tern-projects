@@ -26,6 +26,7 @@ store.AUTO_KEY = "sidebar.auto_tabs"
 store.CARD_KEY = "sidebar.card"
 store.PARKED_FOLD_KEY = "sidebar.parked_folded"
 store.AUTH_KEY = "sidebar.auth"
+store.RECENTS_KEY = "sidebar.recents"
 
 -- Expanded width when none is stored, the icon rail's target width (Tern keeps a split at least a tenth of
 -- its parent, so the rail usually ends wider), and the narrowest width remembered as an expanded width
@@ -71,6 +72,11 @@ end
 -- Whether the Parked section at the top of Projects is folded; unfolded by default so parked tiles are easy to close.
 function store.parked_folded(): boolean
 	return store.get(store.PARKED_FOLD_KEY) == true
+end
+
+-- Recents scope: `all` (the default) or `folder`, the chats started in the sidebar's folder.
+function store.recents(): string
+	return if store.get(store.RECENTS_KEY) == "folder" then "folder" else "all"
 end
 
 -- How Collapse works: "hide" parks the sidebar until it is reopened, "rail" narrows it to an icon rail, "tile"

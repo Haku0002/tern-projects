@@ -28,7 +28,9 @@ The Rust indexer builds automatically on first load.
 - **Sidebar by default in new tabs**: opens at the left edge without stealing focus (configurable under **Settings → Sidebar → Open in new tabs**), enforces one sidebar per tab, and restores remembered width immediately using measured tab width (`sidebar.tab_cols`).
 - **Open in Main by default**: double-click, `Enter`, and the dock's **Resume** button open chats in the main pane beside the sidebar instead of spawning new tabs.
 - **Non-destructive pane swapping**: opening another chat in Main parks the running chat in Tern's deck so it continues executing in the background; reopening it swaps it back. Untouched shell prompts and already-exited panes close cleanly instead of accumulating in the deck.
-- **Explicit placement options**: every chat menu offers **Open in Main**, **Split Right**, **Split Down**, and **Open in New Tab**; project menus add **New chat in Split Right** and **New chat in Split Down**.
+- **Explicit placement options**: every chat menu offers **Open in Main**, **Split Right**, **Split Down**, **Open in New Tab** and **Open in New Window**; project menus add **New chat in Split Right**, **New chat in Split Down** and **New chat in New Window**.
+- **Read-only preview**: **Preview** (chat menu, dock eye button, or `Space`) shows an OMP or Claude Code chat in a drawer over the sidebar without starting it.
+- **Recents scope**: a **This folder** / **All** toggle in the Recents header (default **All**) narrows Recents to chats started in the main chat's folder.
 - **Deduplication & lock safety**: already-open chats focus or unpark instead of launching duplicates, and opening an OMP chat held by an external `omp` process is safely blocked with a notice.
 
 ### 2. Collapsible Sidebar (`Hide`, `Icon rail`, `Tile`)
@@ -59,6 +61,7 @@ The Rust indexer builds automatically on first load.
 ### 6. Windows & OMP Stability Fixes
 - Eliminates Windows `\\?\` verbatim path prefixes across indexed sessions, Git root resolution, folder browsing, and harness launches.
 - Collapses rotated OMP session chains (`continuationOf` and legacy pre-18.13 rotations) into a single entry while keeping `/new` sessions and forks separate, and deletes every file in a chain when permanently deleting an OMP chat.
+- Selective upstream sync of `v0.2.15`–`v0.2.18`: chat preview drawer, Recents folder scope, symlink/junction/letter-case aware folder scopes, and the first-press collapse after a plugin reload (upstream's OVNFS Workspaces tab, placement settings and side memory are not taken).
 - Selective upstream sync (`v0.2.4`–`v0.2.14` fixes, without upstream self-update checks): reversible **Ignore source folder…** rules in Discovered and **Settings → Ignored source folders**, retained project chats across folder edits (`library.sqlite` v4), ACP resume preference handling (`auto_acp` / `keep_tui`), live **Global shortcuts** inspection in Settings, responsive **New chat** timeout/cancel handling, OMP prompt-history cleanup & hardened fail-closed deletions across all harnesses, improved Cargo `PATH` discovery, and Tern 0.9.5 pane-lookup / `status_bar` preference guards.
 
 ---
@@ -74,6 +77,7 @@ The Rust indexer builds automatically on first load.
 | **Open in Main** | `Enter` | `Enter` |
 | **Open in Split Right** | `⌘ Enter` | `Ctrl + Enter` |
 | **Open in New Tab** | `⇧ ⌘ Enter` | `Ctrl + Shift + Enter` |
+| **Preview selected chat** (Projects) | `Space` | `Space` |
 | **Fork chat / Fork in Split Right** | `⌘ B` / `⇧ ⌘ B` | `Ctrl + B` / `Ctrl + Shift + B` |
 | **Rename selected chat** | `F2` | `F2` |
 | **Close selected parked tile** | `Delete` | `Delete` |

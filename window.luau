@@ -12,8 +12,9 @@ local resume = require("./lib/resume")
 local unpct = fmt.unpct
 
 local KIND = "tern-projects.panel"
--- Where a chat opens relative to the sidebar; any other `place` in a URL is rejected.
-local PLACES: { [string]: boolean } = { main = true, right = true, down = true, tab = true }
+-- Where a chat opens relative to the sidebar; any other `place` in a URL is rejected. `window` opens it in a
+-- new Tern window.
+local PLACES: { [string]: boolean } = { main = true, right = true, down = true, tab = true, window = true }
 
 -- `sessions`: every session id an OMP chat is stored under, checked against running omp processes.
 type OpenRequest = { cwd: string, cmd: string, place: string, uid: string?, title: string?, sessions: { string }? }
@@ -477,6 +478,114 @@ local function finish_open(cx: WindowCx, sidebar: PaneInfo, main_before: number?
 	sync_panels(cx)
 end
 
+-- Open in New Window -------------------------------------------------------------------------------
+-- The asking window opens Tern's own new window, which shows a session of its own. That window's `window_start`
+-- takes this one-shot claim and starts the chat there; a window showing a session that already existed when the
+-- claim was made (the asking window, or any window restarting meanwhile) leaves it. A claim older than its
+-- lifetime is dropped.
+local WINDOW_LAUNCH_KEY = "chats.window_launch"
+local WINDOW_LAUNCH_LIFETIME = 15 -- seconds
+
+local function open_in_new_window(cx: WindowCx, req: OpenRequest)
+	local known: { number } = {}
+	for _, sess in cx.sessions:list() do
+		table.insert(known, sess.id)
+	end
+	store.set(WINDOW_LAUNCH_KEY, {
+		cwd = req.cwd,
+		cmd = req.cmd,
+		uid = req.uid,
+		title = req.title,
+		sessions = known,
+		created = os.time(),
+	})
+	local ok, err = pcall(function()
+		cx:command("new_window")
+	end)
+	if not ok then
+		store.set(WINDOW_LAUNCH_KEY, nil)
+		cx:toast("error", "Could not open a new window", tostring(err))
+	end
+end
+
+-- In a window that just started: starts the chat another window asked for. The new session's first tab, which
+-- Tern opened with the window (a blank shell or, with `new_blocks: Agent`, an idle agent, perhaps beside its
+-- sidebar), is closed while nothing ran in it, so the chat is the window's only tab.
+local function take_window_launch(cx: WindowCx)
+	local claim = store.get(WINDOW_LAUNCH_KEY)
+	if type(claim) ~= "table" or type(claim.sessions) ~= "table" then
+		return
+	end
+	local current = cx.sessions:current().id
+	for _, id in claim.sessions do
+		if id == current then
+			return
+		end
+	end
+	-- Consumed before anything opens, so no other window starts it again.
+	store.set(WINDOW_LAUNCH_KEY, nil)
+	local age = if type(claim.created) == "number" then os.time() - claim.created else WINDOW_LAUNCH_LIFETIME
+	local cwd, cmd = claim.cwd, claim.cmd
+	if age < 0 or age >= WINDOW_LAUNCH_LIFETIME or type(cwd) ~= "string" or type(cmd) ~= "string" then
+		return
+	end
+	if cwd == "" or cmd == "" or string.find(cwd, "[%z\r\n]") or string.find(cmd, "[%z\r\n]") then
+		return
+	end
+	local before: { [number]: boolean } = {}
+	for _, t in cx.session:tabs() do
+		before[t.id] = true
+	end
+	local ok, pane = pcall(function(): number?
+		return cx.layout:new_tab({ cwd = cwd, command = cmd })
+	end)
+	if not ok or pane == nil then
+		cx:toast("error", "Could not open chat", if ok then "Tern did not create a tab in the new window." else tostring(pane))
+		return
+	end
+	if type(claim.uid) == "string" then
+		remember(claim.uid, pane, cwd, if type(claim.title) == "string" then claim.title else nil)
+	end
+	local info = find_pane(cx, pane)
+	local chat_tab: TabInfo? = nil
+	for _, t in cx.session:tabs() do
+		if info ~= nil and t.id == info.tab then
+			chat_tab = t
+		end
+	end
+	if chat_tab == nil then
+		return
+	end
+	local others: { TabInfo } = {}
+	for _, t in cx.session:tabs() do
+		if t.session == chat_tab.session and t.id ~= chat_tab.id then
+			table.insert(others, t)
+		end
+	end
+	if #others ~= 1 or not before[others[1].id] then
+		return
+	end
+	local agents = agent_map(cx)
+	local blank: { number } = {}
+	for _, p in cx.session:panes() do
+		if p.tab == others[1].id and p.block ~= KIND then
+			local ag = agents[p.pane]
+			-- An agent Tern started with the window: idle, never answered, nothing typed into its shell.
+			local idle_agent = ag ~= nil and (ag.state == "idle" or ag.state == "waiting_input")
+				and (ag.last_message == nil or ag.last_message == "") and p.last == nil
+			if not idle_agent and not disposable_pane(p, agents) then
+				return
+			end
+		end
+		if p.tab == others[1].id then
+			table.insert(blank, p.pane)
+		end
+	end
+	for _, id in blank do
+		cx.layout:close(id)
+	end
+end
+
 -- Opens a chat for the panel `sidebar` at `req.place`. A chat that already runs is shown, never started
 -- again; otherwise it launches beside the tab's main pane (or the sidebar while the tab has no chat).
 local function open_session_in_layout(cx: WindowCx, sidebar: PaneInfo, req: OpenRequest, resolved_existing: PaneInfo?)
@@ -485,9 +594,15 @@ local function open_session_in_layout(cx: WindowCx, sidebar: PaneInfo, req: Open
 	local uid = req.uid
 	local from_open = if resolved_existing == nil and uid ~= nil then open_pane(cx, uid, req.cwd) else nil
 	local existing = resolved_existing or from_open or live_session_pane(cx, req.sessions)
+	if existing == nil and req.place == "window" then
+		open_in_new_window(cx, req)
+		return
+	end
+	-- A chat already open in this window is shown here, as Open in Main would.
+	local place = if req.place == "window" then "main" else req.place
 	local ok, result = pcall(function(): number?
 		if existing ~= nil then
-			return if show_open(cx, existing, sidebar.pane, main, req.place) then existing.pane else nil
+			return if show_open(cx, existing, sidebar.pane, main, place) then existing.pane else nil
 		end
 		return launch(cx, req, sidebar.pane, main)
 	end)
@@ -508,7 +623,7 @@ local function open_session_in_layout(cx: WindowCx, sidebar: PaneInfo, req: Open
 			end
 		end
 	end
-	finish_open(cx, sidebar, main, pane, req.place)
+	finish_open(cx, sidebar, main, pane, place)
 end
 
 -- The running omp process whose command line names one of `sessions` (`omp --resume <file>`; omp's session
@@ -951,7 +1066,9 @@ local function toggle(cx: WindowCx, mode: string)
 	end
 
 	if panel ~= nil then
-		if not was_collapsed and f == panel and last_mode[panel] == mode then
+		-- After a plugin reload the mode is unknown: the Projects shortcut on the focused sidebar still collapses
+		-- it, while Search and Settings still switch it.
+		if not was_collapsed and f == panel and (last_mode[panel] or "projects") == mode then
 			if #leaves(cx, tab) >= 2 then
 				size_sidebar(cx, panel, "collapse", nil, false)
 				local pf = prev_focus[panel]
@@ -1085,7 +1202,8 @@ local function handle_pane_route(cx: WindowCx, sidebar: PaneInfo, query: string)
 		end
 	elseif op == "show" then
 		local place = param(query, "place") or "main"
-		if not PLACES[place] then return end
+		-- A running pane can't be handed to another window here.
+		if not PLACES[place] or place == "window" then return end
 		local tab = sidebar.tab :: number
 		local main = main_pane(cx, tab)
 		if show_open(cx, target, sidebar.pane, main, place) then
@@ -1206,6 +1324,7 @@ tern.on("window_start", function(cx: WindowCx)
 		end
 	end
 	sync_panels(cx, nil, true)
+	take_window_launch(cx)
 end)
 
 tern.command({

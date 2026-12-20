@@ -19,7 +19,7 @@ export type Item = {
 	data: any?,
 	facts: {[string]: any}?,
 }
-export type Action = {id: string, label: string, keys: {string}?, primary: boolean?, danger: boolean?, disabled: (boolean | string)?, ["end"]: boolean?}
+export type Action = {id: string, label: string, keys: {string}?, primary: boolean?, danger: boolean?, disabled: (boolean | string)?, ["end"]: boolean?, head: boolean?, icon: string?}
 export type Picker = {
 	kind: string,
 	title: string,
@@ -204,7 +204,7 @@ function picker.view(p: Picker, busy: boolean?): any
 			if p.filter and (not sel or sel.disabled) then disabled = true end
 		end
 		local label = if busy and a.id == "close" then "Hide" elseif busy and a.primary and p.busy_label then p.busy_label else a.label
-		table.insert(actions, {id = a.id, label = label, keys = a.keys, primary = a.primary, danger = a.danger, ["end"] = a["end"], disabled = disabled})
+		table.insert(actions, {id = a.id, label = label, keys = a.keys, primary = a.primary, danger = a.danger, ["end"] = a["end"], disabled = disabled, head = a.head, icon = a.icon})
 	end
 	local props: any = {
 		key = "picker:" .. p.kind,

@@ -659,8 +659,53 @@ local function open_editor(s: any, p: any?)
 	end
 	s.cx:render(); focus_editor_field(s)
 end
+-- Use the modern Windows common dialog when PowerShell 7 is installed. The inbox
+-- Windows PowerShell also provides FolderBrowserDialog. No path becomes script text.
+local folder_dialog = [[
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+[System.Windows.Forms.Application]::EnableVisualStyles()
+$dialog = [System.Windows.Forms.FolderBrowserDialog]::new()
+try {
+    $dialog.Description = 'Select a project folder'
+    if ($env:TERN_PROJECT_START -and (Test-Path -LiteralPath $env:TERN_PROJECT_START -PathType Container)) {
+        $dialog.SelectedPath = $env:TERN_PROJECT_START
+    }
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        [Console]::Write($dialog.SelectedPath)
+    }
+} finally { $dialog.Dispose() }
+]]
+local function select_folder(s: any, d: any)
+	if tern.runtime.os ~= "windows" or d.selecting then return end
+	d.selecting = true; d.error = nil; d.focus = "select-folder"; d.selected_all = false
+	focus_editor_field(s)
+	local shell = (tern.getenv("ProgramFiles") or "C:/Program Files") .. "/PowerShell/7/pwsh.exe"
+	if not tern.fs.exists(shell) then shell = (tern.getenv("SystemRoot") or "C:/Windows") .. "/System32/WindowsPowerShell/v1.0/powershell.exe" end
+	local start = d.folders[1] or s.ctx_cwd
+	local function finish(err: string?)
+		d.selecting = false; d.error = err
+		s.cx:render()
+	end
+	local ok, failure = pcall(tern.process.run, {shell, "-NoProfile", "-NonInteractive", "-STA", "-Command", folder_dialog},
+		{env = {TERN_PROJECT_START = start}, timeout_ms = 300000}, function(result)
+			if not live(s) or s.editor ~= d then return end
+			if result.timed_out then finish("Folder selection timed out."); return end
+			if result.status ~= 0 then finish("Could not open the folder dialog. Use Enter path instead."); return end
+			if result.stdout == "" then finish(nil); return end
+			cli.request({op = "folders", path = result.stdout, cwd = s.ctx_cwd, offset = 0, limit = 1}, function(data, err)
+				if not live(s) or s.editor ~= d then return end
+				if err then finish(fmt.error(err)); return end
+				if table.find(d.folders, data.path) then finish("This folder is already in the project."); return end
+				editor.add_folder(d, data.path)
+				finish(nil)
+			end)
+		end)
+	if not ok then finish("Could not start the folder dialog: " .. tostring(failure)) end
+end
 -- Lists `path` (typed text when nil). `opts.filter` keeps a partial name filter; otherwise the
--- field is rewritten to the listed folder followed by "/".
+-- field is rewritten to the listed folder followed by the platform separator.
 local function browse(s: any, path: string?, opts: any?)
 	local d = s.editor
 	if not d or not d.browser then return end
@@ -685,7 +730,9 @@ local function browse(s: any, path: string?, opts: any?)
 			if o.filter then b.filter = o.filter else
 				b.filter = ""
 				local shown = fmt.path(data.path)
-				tf.set(b.picker.query, if string.sub(shown, -1) == "/" then shown else shown .. "/")
+				local sep = if tern.runtime.os == "windows" then "\\" else "/"
+				tf.set(b.picker.query, if string.sub(shown, -1) == sep then shown else shown .. sep)
+				b.picker.query_all = false
 			end
 		end
 		editor.sync_browser(d)
@@ -746,6 +793,8 @@ local function browser_intent(s: any, intent: string?, value: string?)
 		s.cx:render(); focus_editor_field(s)
 	elseif intent == "open" or intent == "complete" then browse(s, value)
 	elseif intent == "browse" then browse(s, nil)
+	elseif intent == "paste" then open_window_url(s, "tern-projects://sidebar?state=paste")
+	elseif intent == "copy" and value then copy(s, value, "folder path")
 	elseif intent == "query" then browser_query(s)
 	elseif intent == "more" then browse_more(s)
 	elseif intent == "add" then
@@ -759,6 +808,7 @@ local function browser_intent(s: any, intent: string?, value: string?)
 		end
 		if table.find(d.folders, target) then return end
 		editor.add_folder(d, target)
+		d.error = nil
 		d.browser = nil; d.focus = "add-folder"
 		s.cx:render(); focus_editor_field(s)
 	end
@@ -768,9 +818,16 @@ local function editor_intent(s: any, intent: string?, value: string?)
 	if not d or not intent then return end
 	if intent == "focus" then focus_editor_field(s); return end
 	if intent == "cancel" then s.editor = nil; s.tokens.prefill = (s.tokens.prefill or 0) + 1; s.cx:frame({{"focus", NULL}}); return end
+	if d.selecting then return end
+	if intent == "select-folder" then select_folder(s, d); return end
+	if intent == "copy-folder" then
+		local path = d.folders[tonumber(value) or 0]
+		if path then copy(s, path, "folder path") end
+		return
+	end
 	if intent == "browse" then
 		-- Start beside the primary folder: related folders usually share its parent.
-		local start = if d.folders[1] then (string.match(d.folders[1], "^(.+)/[^/]+/?$") or d.folders[1]) else nil
+		local start = if d.folders[1] then (editor.split(d.folders[1]) or d.folders[1]) elseif s.ctx_cwd ~= "" then s.ctx_cwd else "~"
 		editor.open_browser(d, start)
 		s.cx:frame({{"focus", NULL}})
 		browse(s, start)
@@ -1093,7 +1150,7 @@ local function new_chat(s: any, key: string?, choose: boolean, place: string)
 		s.editor.browser.picker.title = "New chat"
 		s.editor.browser.picker.subtitle = "Choose a starting folder"
 		if s.collapsed then request_sidebar(s, "expand") end
-		browse(s, nil)
+		browse(s, "~")
 		return
 	end
 	start_launch(s, choose)
@@ -2585,6 +2642,7 @@ local panel: BlockDef<any> = {
 		end
 		if s.editor then
 			local d = s.editor
+			if d.selecting and k.name ~= "escape" then return true end
 			if d.browser then
 				local handled, intent, value = editor.browser_key(d, k)
 				browser_intent(s, intent, value)
@@ -2781,7 +2839,7 @@ local panel: BlockDef<any> = {
 				if not s.tile then check_width_soon(s) end
 			elseif s.editor then
 				if s.editor.browser then
-					if act == "close" or act == "add" then browser_intent(s, act, nil)
+					if act == "close" or act == "add" or act == "paste" then browser_intent(s, act, nil)
 					elseif act == "go" then local _, intent, v = editor.browser_key(s.editor, {name = "enter"} :: any); browser_intent(s, intent, v)
 					elseif act == "clear" then
 						tf.set(s.editor.browser.picker.query, "")

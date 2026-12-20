@@ -1552,7 +1552,10 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	end
 	if route == "sidebar" then
 		local state, cols = param(query, "state"), param(query, "cols")
-		if state == "sync" then
+		if state == "paste" then
+			-- Tern delivers the clipboard as a paste key. Never paste into a different pane.
+			if cx.session:focused() == origin.pane then cx:action("paste") end
+		elseif state == "sync" then
 			local rail_param = param(query, "rail")
 			if rail_param == "1" then
 				rail_panes[origin.pane] = true

@@ -8,6 +8,7 @@ local c = require("./ui")
 local picker = require("./picker")
 local ui = tern.ui
 local editor = {}
+local windows = tern.runtime.os == "windows"
 
 local ICONS = {
 	{id = "folder", label = "Folder"},
@@ -63,8 +64,10 @@ function editor.controls(d: any): {string}
 	table.insert(out, "icon=" .. d.icon)
 	for i in d.folders do
 		if i > 1 then table.insert(out, "primary=" .. tostring(i)) end
+		table.insert(out, "copy-folder=" .. tostring(i))
 		table.insert(out, "remove-folder=" .. tostring(i))
 	end
+	if windows then table.insert(out, "select-folder") end
 	table.insert(out, "add-folder"); table.insert(out, "cancel"); table.insert(out, "save")
 	return out
 end
@@ -88,6 +91,7 @@ function editor.action(d: any, act: string, value: string?): string?
 		d.focus = "remove-folder=1"
 	elseif act == "remove-folder" then
 		table.remove(d.folders, tonumber(value) or 0)
+		d.error = nil
 		focus_valid(d)
 	elseif act == "add-folder" then return "browse"
 	elseif act == "save" then
@@ -180,6 +184,7 @@ function editor.view(d: any, busy: boolean): any
 			then ui.el("span", {class = "tp-tag", text = "Primary", title = "New chats start here"})
 			else c.icon_button("arrow-up", act("primary=" .. tostring(i)), "Make primary", {variant = "ghost", size = "xs", focused = f == "primary=" .. tostring(i), disabled = busy})
 		table.insert(kids, ui.el("div", {class = "tp-folder-slot"}, {primary}))
+		table.insert(kids, c.icon_button("copy", act("copy-folder=" .. tostring(i)), "Copy folder path", {variant = "ghost", size = "xs", focused = f == "copy-folder=" .. tostring(i), disabled = busy}))
 		table.insert(kids, c.icon_button("x", act("remove-folder=" .. tostring(i)), "Remove " .. fmt.path(path), {variant = "ghost", size = "xs", focused = f == "remove-folder=" .. tostring(i), disabled = busy}))
 		table.insert(rows, ui.el("div", {key = path, class = "tp-folder" .. (if i == 1 then " primary" else "")}, kids))
 	end
@@ -193,15 +198,18 @@ function editor.view(d: any, busy: boolean): any
 	if #d.folders > 0 then
 		table.insert(body, c.note("New chats start in the primary folder. Chats from " .. (if #d.folders == 1 then "this folder" else "these folders") .. ", including subfolders, appear here."))
 	end
-	table.insert(body, ui.el("div", {class = "tp-row"}, {
-		c.button("Add folder…", act("add-folder"), {icon = "plus", size = "sm", focused = f == "add-folder", disabled = busy}),
-	}))
+	local actions = {}
+	if windows then
+		table.insert(actions, c.button(if d.selecting then "Selecting…" else "Select folder…", act("select-folder"), {key = "select", icon = "folder-open", size = "sm", focused = f == "select-folder", disabled = busy or d.selecting}))
+	end
+	table.insert(actions, c.button(if windows then "Enter path…" else "Add folder…", act("add-folder"), {key = "path", icon = "plus", size = "sm", focused = f == "add-folder", disabled = busy or d.selecting, title = "Type or paste a path, or browse folders"}))
+	table.insert(body, ui.el("div", {key = "folders", class = "tp-row tp-folder-actions"}, actions))
 	if d.error then table.insert(body, c.banner("editor-error", "error", "warn", d.error)) end
 	local save_label = if d.id then "Save changes" else "Create project"
 	local footer = c.footer({
 		c.button("Cancel", act("cancel"), {variant = "ghost", focused = f == "cancel", disabled = busy}),
 		c.grow(),
-		c.button(if busy then "Saving…" else save_label, act("save"), {variant = "primary", focused = f == "save", disabled = busy or not editor.valid(d), title = if editor.valid(d) then "⌘⏎" else "Add a name and at least one folder"}),
+		c.button(if busy then "Saving…" else save_label, act("save"), {variant = "primary", focused = f == "save", disabled = busy or d.selecting or not editor.valid(d), title = if editor.valid(d) then "⌘⏎" else "Add a name and at least one folder"}),
 	})
 	return ui.node("overlay", {key = "editor", modal = true, size = "md", head = if d.id then "Edit project" else "Create project", role = "tern-projects.dialog"}, {
 		ui.el("div", {key = "form", class = "tp-form"}, body),
@@ -236,7 +244,7 @@ function editor.open_browser(d: any, start: string?)
 		search = true,
 		query = if start then fmt.path(start) else "",
 		filter = false,
-		placeholder = "Type a path, like ~/work/app",
+		placeholder = "Type or paste a folder path",
 		state = "loading",
 		items = {},
 		actions = {},
@@ -245,19 +253,23 @@ function editor.open_browser(d: any, start: string?)
 	editor.sync_browser(d)
 end
 
--- Splits field text into the folder it names and the partial name typed after it.
-function editor.split(text: string): (string?, string)
-	if text == "" then return nil, "" end
-	if string.sub(text, -1) == "/" then return (if #text > 1 then string.sub(text, 1, -2) else "/"), "" end
-	local dir, base = string.match(text, "^(.*)/([^/]*)$")
-	if dir == nil then return nil, text end
-	return (if dir == "" then "/" else dir), base :: string
+local function separators(text: string): string
+	return if windows then (string.gsub(text, "\\", "/")) else text
 end
 
--- Whether `dir` (as typed) names the listed folder.
+-- Keep the slash on drive roots: C: alone is drive-relative on Windows.
+function editor.split(text: string): (string?, string)
+	local dir, base = string.match(separators(text), "^(.*)/([^/]*)$")
+	if dir == nil then return nil, text end
+	if dir == "" or (windows and string.match(dir, "^%a:$")) then dir ..= "/" end
+	return dir, base :: string
+end
+
 function editor.is_listing(b: any, dir: string?): boolean
 	if not dir or not b.listing then return false end
-	return dir == b.listing or dir == fmt.path(b.listing)
+	local listed = separators(b.listing)
+	if windows then return string.lower(dir) == string.lower(listed) end
+	return dir == listed or dir == fmt.path(listed)
 end
 
 -- Rebuilds picker rows and actions from the browser state.
@@ -305,17 +317,38 @@ function editor.sync_browser(d: any)
 	local exists = b.target ~= nil and table.find(d.folders, b.target) ~= nil
 	local name = if b.target then fmt.basename(fmt.path(b.target)) else nil
 	p.actions = {
+		{id = "paste", label = "Paste folder path", head = true, icon = "clipboard", keys = {if tern.runtime.os == "macos" then "cmd+v" else "ctrl+v"}},
 		{id = "close", label = if d.launch_only then "Cancel" else "Back", keys = {"esc"}},
 		{id = "go", label = if sel and sel.data and sel.data.use then "Use this folder" elseif sel and sel.id == "more" then "Show more" else "Open folder", keys = {"enter"}, disabled = b.busy or b.error ~= nil or not sel},
 		{id = "add", label = if exists then "Already in project" elseif name then (if d.launch_only then "Start in “" else "Add “") .. name .. "”" else (if d.launch_only then "Start here" else "Add folder"), keys = {if tern.runtime.os == "macos" then "cmd+enter" else "ctrl+enter"}, primary = true, disabled = (b.target == nil or exists)},
 	}
 end
 
--- Folder picker keys. Returns handled, an intent ("close", "open", "browse", "complete",
--- "more", "add", "query") and a path for open/complete.
+-- Folder picker keys return a panel intent and an optional path.
 function editor.browser_key(d: any, k: Key): (boolean, string?, string?)
 	local b = d.browser
 	local p = b.picker
+	-- Pasting a path can replace the initial listing before it finishes loading.
+	if k.name == "v" and (if tern.runtime.os == "macos" then k.meta else k.ctrl) then return true, "paste", nil end
+	if k.name == "c" and (k.ctrl or k.meta) then return true, "copy", p.query.text end
+	if k.name == "paste" and k.text then
+		-- Explorer's Copy as path quotes the whole path. Resolve an absolute paste directly,
+		-- not as a partial filter that might select a different sibling or miss a later page.
+		local path = string.gsub(string.gsub(k.text, "^%s+", ""), "%s+$", "")
+		if path == "" then return true, nil, nil end
+		if string.find(path, "[\r\n]") then
+			b.gen += 1; b.busy = false; b.error = "Paste one folder path at a time."
+			editor.sync_browser(d)
+			return true, nil, nil
+		end
+		if windows then path = string.match(path, '^"(.*)"$') or path end
+		local normalized = separators(path)
+		if string.sub(normalized, 1, 1) == "/" or string.match(normalized, "^~/") or (windows and string.match(normalized, "^%a:/")) then
+			tf.set(p.query, path)
+			p.query_all = false
+			return true, "browse", nil
+		end
+	end
 	if b.busy and (k.name == "enter" or k.name == "tab") then return true, nil, nil end
 	if k.name == "enter" and (k.meta or k.ctrl) then
 		editor.sync_browser(d)
@@ -335,11 +368,8 @@ function editor.browser_key(d: any, k: Key): (boolean, string?, string?)
 		return true, nil, nil
 	end
 	local handled, intent = picker.key(p, k)
-	if intent == "query" then return true, "query", nil end
-	if intent == "close" then return true, "close", nil end
-	if intent == "add" then return true, "add", nil end
 	if intent == nil then editor.sync_browser(d) end
-	return handled, nil, nil
+	return handled, intent, nil
 end
 
 return editor
